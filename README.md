@@ -165,3 +165,9 @@ and the reconstruction pipeline behind a small set of interfaces in `src/recon`.
 Groups with requirements that differ from the default configuration are encouraged to fork or
 to request a dedicated branch; the acquisition/reconstruction split and the manifest-based
 provenance make such customisations straightforward to maintain.
+
+## Documentation
+
+- [docs/MANUAL.md](docs/MANUAL.md) — implementation and operation manual (build, configuration reference, hardware interface, timing plan, data path, reconstruction, provenance and troubleshooting).
+- [docs/ENGINEERING_NOTES.md](docs/ENGINEERING_NOTES.md) — engineering design notes.
+
