@@ -198,3 +198,62 @@ and then back-fills the reconstruction parameters from the manifest.
 
 The source code is released under the licence included in the repository. If you use
 XStream in published work, please cite the accompanying article.
+
+## 11. Field reference
+
+This section gives the field-level definitions that the article refers to but does not
+enumerate.
+
+### 11.1 Timing-calibration statistics
+
+| Statistic | Definition |
+|---|---|
+| `T_raw` | baseline period from the linear fit of the frame-period sequence; the raw frame period used by the timing plan |
+| mean / median | arithmetic mean and median of the measured frame periods |
+| minimum / maximum | extreme measured periods; a single outlier usually indicates a dropped frame |
+| standard deviation | spread of the period samples, i.e. readout jitter |
+| maximum period deviation | largest absolute deviation from the fitted period |
+| drift | slope of the linear fit; slow variation of the camera clock over the calibration window |
+| maximum fit residual | largest residual of the linear fit; a large value signals an unstable period |
+| dropped-frame rate | fraction of frames missing relative to the expected count |
+
+### 11.2 Scan manifest (`scan_manifest.json`)
+
+| Group | Fields |
+|---|---|
+| acquisition | exposure value and unit, ROI (x, y, width, height), camera gain and speed, scan mode, projection count, start/end angle, raw-frame stride, flat settings, save path |
+| plan | allowed blur, maximum angular velocity, angular step, stride, projection period, lead angle, first-valid-projection delay, total scan time |
+| timing | calibration statistics above plus per-stage start/end timestamps and durations |
+| flats | flat groups (start index, interval, count, end index) |
+| motors | per-axis pulse constants and the speed table in use |
+| provenance | software version, completion flags, timestamps |
+
+Reconstruction bootstraps from this file: it validates the scan-completion flag, then
+back-fills the reconstruction parameters from the manifest.
+
+### 11.3 Queue-task state and result
+
+| Field | Meaning |
+|---|---|
+| task id | queue identifier, also used as the output folder name |
+| status | queued / running / done / failed, restored after an abnormal exit |
+| COR initial / auto / final | user value, automatic estimate and refined value actually used |
+| failing stage | first stage that raised an error |
+| error code / message | diagnostic identifier and text |
+| timing | per-stage durations for the task |
+
+### 11.4 Motion commands and status frames
+
+Commands are absolute moves, relative moves (axis, target pulse count, speed table),
+single-axis stop and all-axis stop. Status frames are parsed into four states: idle,
+ready, operating and end; an axis has finished its motion when the state reaches end.
+The command grammar and the status-frame layout are documented in the controller
+protocol section of this manual; the software only relies on the four states and on the
+target pulse count for completion detection.
+
+### 11.5 Speed tables
+
+Each speed table defines start speed, top speed, acceleration time, deceleration time and
+acceleration pattern. Reference values for every axis are listed in the table in
+Section 4.2.
+
