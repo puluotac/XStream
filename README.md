@@ -1,13 +1,13 @@
 # XStream
 
-**XStream** (formerly *CT_Stream*) is a single-workstation system that integrates motorized
+**XStream** (formerly *CT_Stream*) is a single integrated system that integrates motorized
 CT acquisition, pipelined storage, local GPU reconstruction and automated provenance
 recording for parallel-beam computed tomography at the **SSRF BL16U2** fast-imaging
 beamline. It is designed for the case in which CT datasets are too large to be shipped to a
-central computing centre: reconstruction runs on the beamline workstation itself, while
+central computing centre: reconstruction runs on the beamline system itself, while
 acquisition is still in progress.
 
-This repository contains the complete C++ source of the workstation.
+This repository contains the complete C++ source of the system.
 
 ## Highlights
 
@@ -16,7 +16,7 @@ This repository contains the complete C++ source of the workstation.
   *2D time-series* capture.
 - **Software-defined deterministic timing for continuous-rotation scanning.** For a
   commercial large-format sCMOS camera that provides no position-synchronized triggering,
-  the workstation (i) calibrates the frame period on line, (ii) derives the maximum angular
+  the system (i) calibrates the frame period on line, (ii) derives the maximum angular
   velocity from an explicit edge-blur constraint, and (iii) aligns the frame stride to an
   integer multiple of the calibrated period, so that every retained projection corresponds
   to a known angle. No hardware trigger (PSO/MCS) is required.
@@ -58,10 +58,11 @@ This repository contains the complete C++ source of the workstation.
 The system is described in:
 
 > N. Zhao, K. Du, K. Li, F. Tao, G. Du, and T. Xiao,
-> *XStream: an integrated CT acquisition and reconstruction workstation with
-> software-defined continuous-rotation timing*, 2026 (submitted; preprint to appear).
+> *XStream (X-ray Extreme Stream): An Integrated System for Automated CT and 2D
+> Time-Series Acquisition with Local GPU Reconstruction at the SSRF BL16U2 Fast-Imaging
+> Beamline*, Journal of Synchrotron Radiation, 2026 (manuscript vl5069, submitted).
 
-Measured against the previous production workflow at the same beamline, the workstation
+Measured against the previous production workflow at the same beamline, the system
 shortens CT acquisition by 3.4–3.7× (step-and-shoot) and 7.2–17.0× (continuous rotation),
 reduces the per-sample storage overhead from 826.8 s to nearly zero, and acquires 20 000-frame
 2D time series where the previous software fails at 2 000 frames.

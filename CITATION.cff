@@ -1,8 +1,8 @@
 cff-version: 1.2.0
 message: "If you use XStream in academic work, please cite the accompanying paper."
-title: "XStream: an integrated CT acquisition and reconstruction workstation with software-defined continuous-rotation timing"
+title: "XStream (X-ray Extreme Stream)"
 abstract: >-
-  XStream is a single-workstation system that integrates motorized CT acquisition,
+  XStream is a single integrated system that integrates motorized CT acquisition,
   pipelined storage, local GPU reconstruction and automated provenance recording for
   parallel-beam CT at a synchrotron fast-imaging beamline. For continuous-rotation
   (fly) scanning with a commercial free-running sCMOS camera that provides no
@@ -43,3 +43,21 @@ authors:
   - family-names: Xiao
     given-names: Tiqiao
     affiliation: "Shanghai Synchrotron Radiation Facility, Shanghai Advanced Research Institute, Chinese Academy of Sciences"
+preferred-citation:
+  type: article
+  title: "XStream (X-ray Extreme Stream): An Integrated System for Automated CT and 2D Time-Series Acquisition with Local GPU Reconstruction at the SSRF BL16U2 Fast-Imaging Beamline"
+  authors:
+    - family-names: Zhao
+      given-names: Nixi
+    - family-names: Du
+      given-names: Kang
+    - family-names: Li
+      given-names: Ke
+    - family-names: Tao
+      given-names: Fen
+    - family-names: Du
+      given-names: Guohao
+    - family-names: Xiao
+      given-names: Tiqiao
+  journal: "Journal of Synchrotron Radiation"
+  year: 2026

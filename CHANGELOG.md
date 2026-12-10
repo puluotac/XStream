@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026-12-11 — revised JSR manuscript citation
+
+- Updated `README.md` and `CITATION.cff` to the revised paper title, *XStream (X-ray Extreme
+  Stream): An Integrated System for Automated CT and 2D Time-Series Acquisition with Local GPU
+  Reconstruction at the SSRF BL16U2 Fast-Imaging Beamline* (Journal of Synchrotron Radiation,
+  manuscript vl5069), following the terminology revision from "workstation" to "system".
+- `docs/MANUAL.md` documents the build/configuration reference and the timing plan cited by the
+  paper; the README links to it under Documentation.
+
 ## 2026-10-15 — open-source release preparation
 
 - Added `LICENSE` (Apache-2.0), `NOTICE` (third-party components and their licenses) and
