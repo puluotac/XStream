@@ -24,6 +24,7 @@ struct ContinuousFrameRouteSettings
     int projectionCount = 0;
     bool flyScan = false;
     bool autoCor = false;
+    bool reverseAngle = false;
     bool previewEnabled = true;
     int previewIntervalMs = 50;
 };

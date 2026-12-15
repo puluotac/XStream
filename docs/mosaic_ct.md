@@ -1,8 +1,77 @@
 # 大视场局部 CT 拼接（Mosaic）
 
+## BL16U2 当前流程（2026-12-16）
+
+1. 在左侧 Mosaic 填写 X0、X90、Z 的起点、带符号步距、位置数以及标定像素尺寸。位置数包括起点。两张预览使用同一组 Z 高度。
+2. 预览分别在起始角和起始角加 90° 拍摄。每个方向各拍一张平场，完成后输出 R0、R90 的拼图和诊断记录。正常结束时返回设定起点。预览可根据图像细化重叠位置。
+3. 正式采集选择步进或飞扫，启动时冻结本组 CT 重建参数。每块写盘并校验完毕即进入现有重建队列，后续采集可与单块重建并行。各块独立估算 COR，采用 OfflineFBP、两侧各外扩 256 像素、Taper 为 0，写出未拉伸的 float32 TIFF。
+4. 全部单块重建完成后，在右侧 Mosaic Recon 选择正式采集的 `mosaic_manifest.json`，填写拼接 R，点击 `Start Mosaic Recon`。输出位于清单旁新建的 `MosaicRecon_R数值`。保留已有结果，重复试验时移走同名输出或选用不同 R。
+
+### 切片坐标与网格
+
+切片列向右、行向下递增，层号跟随探测器行号。实时和离线 FBP 均按探测器横向单位矢量反投影。相对探测器中心的横坐标为 `x cos(θ) + y sin(θ) + COR`。旧离线内核用了射线方向，修正后对应旧切片顺时针旋转 90°。原始投影和层序无需旋转。
+
+| 电机正向 | 特征在图像内的移动 | 该块在拼接体中的原点 |
+| --- | --- | --- |
+| X0，R=0° | 向右 | 向左，列号减小 |
+| X90，R=90° | 向右 | 向上，行号减小 |
+| Z | 向上 | 向更大的层号移动 |
+
+`src/core/common/SliceGeometry.h` 集中维护方向常量。程序用 `ACTUAL_CONTROLLER_UM` 减 `ORIGIN_CONTROLLER_UM`，按 `(-ΔX0, -ΔX90, +ΔZ) / PIXEL_UM` 计算位置。旧清单中的方向、旋转角、预先保存的体素坐标不会覆盖实测位置。小数位移保留到融合时插值。
+
+`IX/IY/IZ` 是从零开始的网格下标。空间编号按 `1 + IX + nx × (IY + ny × IZ)` 计算。2×2×2 的采集顺序为 1、2、4、3、7、8、6、5。正式拼接依据机械位置放置，文件列表、蛇形先后和显示位置分别处理。X0 为正步距、X90 为负步距时，第一高度的图像上排为 2、1，下排为 4、3。
+
+### 正式拼接的微调
+
+1. 以网格下标查找 X0、X90、Z 的相邻块，用机械位置预测重叠区。每对在共同高度范围的 10%、30%、70%、90% 附近取样，重复层只读一次。跨高度的匹配也只约束平面内的位置。
+2. 在可信圆内部选取多个局部窗口，先做高斯差分再计算归一化互相关（NCC）。3200 像素宽时窗口为 184 × 184，搜索半径为 30 像素。程序剔除空白、峰值落在搜索边界、多峰歧义及不符合刚体关系的匹配。每对至少需要 6 个一致匹配，有多层可用时需来自至少两层。
+3. 把相邻块的匹配点一起拟合，Huber 损失降低大残差点的影响。每组连通图固定空间索引最靠前的一块。每块仅估计 XY 平移和绕图心的小角度旋转。整组切片沿用同一变换，Z 仍按电机读数计算。每次拼接从当前切片重新估计，修改 Alpha 后位置可能略有差异。
+4. 匹配不足时，程序提示检查接缝。失去直接约束的边可通过其他相邻块定位，互不连通的组分别使用自己的机械锚点，孤立块保持机械位置。结果记录包括配准状态、分组、各边残差和每块的变换矩阵。变换过大、求解不收敛或输入无效时停止。
+
+### 覆盖与接缝
+
+- 右侧界面默认 R 为 1600 px，可手动修改。程序用同一组双线性系数插值圆形羽化权重和加权灰度，归一化后逐层写出 float32 TIFF。保留原灰度，不做亮度拟合、非刚性变形或样品专用偏移。切片工作集估算上限为 4 GiB。
+- 规则矩形网格的交界中心需满足 `R > hypot(Δ列, Δ行) / 2`。边界点的权重为零。两轴等步距 1456 µm、像素 0.65 µm 时，每步 2240 px，中心阈值为 1583.92 px。R=1540 时有菱形缺口。输入 R=1600，宽度 3200 时有效半径为 1599.5 px。
+- 对每个高度的每组四个相邻块，程序根据配准后四个原点的几何中心计算到最近原点的距离。半径不足会提示并写入 `COVERAGE`。检查只针对这些中心。它不能验证结构对齐、轴倾斜、畸变、Z 方向缺口或有效成像质量。
+- 原始扫描仍可重建。旧离线切片缺少新坐标标记，须重新重建后拼接。保留旧结果，不要手动改标记。详见[重建记录](reconstruction_record.md)及[验证记录](mosaic_validation.md)。
+
+### 命令行验证
+
+```powershell
+cmake --preset vs2022-release
+cmake --build --preset build-release
+ctest --preset test-release --output-on-failure
+ct_mosaic --self-test NEW_TEST_DIRECTORY
+ct_mosaic --stitch mosaic_manifest.json NEW_OUTPUT Recon
+ct_mosaic --check-slices NEW_OUTPUT 32
+```
+
+`--stitch` 的最后一个可选参数为 JSON 对象，接受 `RECONSTRUCTION_RADIUS_PX` 和 `RECONSTRUCTION_FEATHER_PX`。测试可指定 `CT_UI_SMOKE` 截图目录和 `CT_MOSAIC_STITCH_TEST` 清单路径，`CT_MOSAIC_TEST_RADIUS` 可覆盖界面测试半径。测试会创建真实拼接输出，请使用独立数据目录。
+
+<details>
+<summary>2026 年 11 月的设计与测试记录，供追溯历史版本</summary>
+
+以下保留早期界面、命令和算法的记录。当前操作以本文上半部分为准。
+
+
 本实现采用 X0/X90 局部步进 CT、Z 分高度、独立重建后拼体数据。
 不包含 Y 扩展投影/正弦图拼接，也不是直接复制 Tomosaic 源码。
 目前软件和合成数据验收可重复；没有有光组织数据的质量验收结论。
+
+## 采集与重建分离（2026-11-17）
+
+左侧 Mosaic 只负责采集。Preview acquisition positions 预览各块物理偏移和按当前位置计算的目标，不发送运动命令。
+Start 不要求重建坐标标定，不读取右侧 Alpha 或重建方法。完成后不自动重建、不创建 Recon 目录。
+空间预检仅计算原始投影、平场和参考图及 10% 余量，不再要求预留全部浮点重建体积。
+
+右侧新增与 CT Recon 并列的 Mosaic 页，独立保存相位、滤波、计算、轴映射、配准和输出设置。
+这些设置在会话中保存为 MOSAIC_RECONSTRUCTION，不与普通 CT 参数互相覆盖。
+重建配置和拼接映射在入队时一起冻结；之后修改两页参数都不改变已有任务。
+
+新采集总清单 VERSION=2、ACQUISITION_ONLY=true，只保存采集几何、物理目标、实际读回位置等扫描事实。
+不写重建方法、轴映射或 VOXEL_ORIGIN。离线处理根据实际位置减初始位置，再用右侧映射换算体素位置。
+映射设置记录在局部重建任务与最终 reconstruction.json 的 PROCESSING 中，不回写扫描清单。
+复用配准要求数据指纹、坐标映射和重建方法一致，Alpha 可以不同。
 
 ## 数据与操作
 
@@ -12,30 +81,29 @@ Mosaic 中输入的是样品**毫米尺寸，不是 tile 数量**：对于书页
 像素尺寸必须采用实际标定值；默认 0.65 µm，不把名义物镜倍率当成标定。
 
 1. 将样品中心对准初始旋转中心，确认样品全角度转动、平场 Y 移出以及各定位轴行程安全。
-2. 标定 X0/X90/Z 到当前重建算法切片坐标的方向、旋转角和符号，再勾选 `Axis mapping calibrated`。
+2. 采集不需要坐标标定。离线处理前，在右侧 Mosaic 页标定 X0/X90/Z 到当前重建算法切片坐标的方向、旋转角和符号，再勾选 `Axis mapping calibrated`。
    FBP 与 Gridrec 的输出坐标约定可能不同，换算法不能直接复用标定。标定角表示正 X0 电机运动
    在切片 XY 中的方向；规划器对局部物体坐标自动取反。Z sign 同样是正电机方向对应图像方向。
 3. 设置 overlap、有效圆直径比例、定位后的 settle 时间，以及每组平场数量和 Y 移出距离。
    规划器使用有效圆内的矩形核心覆盖样品，薄板厚度较小时可减少 X90 位置数。
 4. Mosaic 固定使用 Flat 校正。每个 tile 使用自己的平场组，不拍暗场、不需要暗场文件，也不受右侧 Flat-Dark 残留选择影响。
 5. Save Path 必须为新目录。界面显示容量估计；本机可查询到余量时会阻止明显空间不足的任务。
-6. Start 会快照右侧重建参数。每个 tile 定位后必须独立确认 STR=Idle 且 RDP 到位，随后调用现有步进流程。
+6. Start 仅启动采集。每个 tile 定位后必须独立确认 STR=Idle 且 RDP 到位，随后调用现有步进流程。
    全过程保留脉冲计数位置、目标位置和网格索引；RDP 不是独立编码器测量。
-7. 每个 tile 完成后顺序进入现有重建队列，固定输出未窗口化 float32 TIFF。全部成功后自动拼接。
+7. 所有 tile 保存完整投影、平场和参考图后，采集结束。之后在右侧 Mosaic 页打开总清单，
+   点击 `Reconstruct tiles and stitch`，才进入浮点重建队列，全部成功后自动拼接。
    完成时电机停留在最后一个 tile，不自动回初始位置。
 
 ```
 样品根目录/
-  mosaic_manifest.json         # 规划、轴标定、tile 实际位置和完成情况
+  mosaic_manifest.json         # 采集规划、tile 实际位置和完成情况
   Tile_0001/
     scan_manifest.json
     Tomo_0000001.tif ...
     Flat_0000001.tif ...
     alignment180.tif
     Recon/
-      reconstruction.json     # 独立的重建参数快照/任务结果
-      recon_params.json
-      recon_result.json
+      reconstruction.json     # 请求参数 SETTINGS、实际参数 ACTUAL_PARAMETERS、结果 RESULT
       Slice_0000.tiff ...      # 沿用已有局部重建命名
   Tile_0002/ ...
   MosaicRecon/
@@ -43,8 +111,8 @@ Mosaic 中输入的是样品**毫米尺寸，不是 tile 数量**：对于书页
     Slice_0000001.tif ...      # 最终 float32 拼接体，从 1 开始
 ```
 
-重新试 Alpha：打开同一 `mosaic_manifest.json`，修改右侧相位恢复参数，设置新的 tile 重建子目录名
-和新的最终输出目录名，点击 `Reconstruct all tiles with current parameters`。
+重新试 Alpha：打开同一 `mosaic_manifest.json`，修改右侧 Mosaic 页相位恢复参数，设置新的 tile 重建子目录名
+和新的最终输出目录名，点击 `Reconstruct tiles and stitch`。
 存在成功的 `MosaicRecon/reconstruction.json` 时默认复用它的配准坐标；也可指定同一数据集的其他成功结果。
 复用会校验源清单指纹，保持位移坐标原值，只重新估计灰度关系。禁止覆盖已有输出。
 扫描 JSON 不会因重复重建被改写。队列仍为内存队列，重启后不恢复顺序。
@@ -92,3 +160,51 @@ ct_mosaic --check-slices 输出目录 32
 有光时仍需逐级验收：先 2×1，再含 X90/Z 邻居的小网格，最后目标尺寸。
 核验单结构无双影、结构宽度保持、接缝灰度/亮暗边、残差、Alpha 冻结坐标；
 并实测定位、Y 平场复位、Stop 和异常重启恢复。不要直接用大脑片全任务替代首轮标定。
+
+
+## 2026-11-20: Mosaic step/fly acquisition
+
+Formal scan mode selects Step CT or Fly CT. Both retain the X0/X90/Z snake and alternating R direction.
+The shared Y flat move is signed. Step has flats per group and an intermediate interval (0 means start/end only);
+Fly has flats at each end (e.g. 3 means 3 before and 3 after each tile). A flat count of 0 disables flats.
+Mode-specific controls are hidden when not applicable, and settings persist in last_session.json.
+Fly reuses the ordinary Fly page's allowed-blur setting and current exposure/ROI timing calibration;
+invalid timing, R lead travel/speed, or Y flat travel blocks the formal task before positioning.
+
+For N projections, the logical files always represent begin + (i-1)*180/N, i=1..N.
+Forward continuous acquisition saves Tomo_0000001..N then alignment180; reverse saves alignment180 first,
+then Tomo_N..0000001. Both retain N+1 frames with the original integer raw-frame stride.
+Lead and sweep targets mirror with direction. Endpoint validation uses a signed device-frame offset
+between the 0-degree logical projection and the 180-degree reference. Metadata angles follow file indices.
+Reverse flat groups are remapped to logical file order while preserving their actual flat file indices.
+A tile is accepted only after its planned projections, reference and all flat groups exist.
+
+Formal Mosaic now queues each completely saved and verified tile into the existing reconstruction queue.
+Queue execution starts as soon as a verified tile is available, concurrently with acquisition of subsequent
+tiles. Reconstruction remains serial (one active worker); projection coverage preview still defers the queue.
+Reconstruction settings are frozen from CT Recon at formal acquisition start, with per-tile actual geometry,
+input paths, automatic COR and 32-bit TIFF output under Tile_XXXX/Recon. Preview stitching is separate.
+Hardware-free tests do not establish actual reverse-motion angle accuracy or image quality; those require
+an illuminated forward/reverse comparison with the current sample and exposure.
+
+
+## Current right Mosaic page: projection previews (2026-11-20)
+
+The previous GUI tile-reconstruction/volume-stitch workflow has been removed. Use Open preview manifest
+with mosaic_preview_manifest.json, choose Beginning angle or Beginning+90, and Restitch and save overview TIFFs.
+During left coverage preview, completed frames automatically update this page in the background. Full-resolution
+R0_overview.tif, R90_overview.tif and preview_stitch.json are saved in a fresh PreviewStitch timestamp subdirectory.
+Borders/indices are display-only. At each R0/R90 phase start, X0/X90/Z are positioned at the configured
+starts, then Y moves from its frozen original position by Shared Y flat move. One flat is captured with
+the same exposure/ROI, saved to R0/Flat_0000001.tif or R90/Flat_0000001.tif, and recorded under FLATS.
+Verified Y return precedes every first specimen frame. The same Z rows are used for both phases.
+The right stitcher applies projection / matching phase flat * mean(flat), before registration and fusion.
+The overlap-estimated illumination fitting has been removed entirely. Missing/incomplete, wrong-size,
+zero-valued or saturated flats fail explicitly; old flat-less previews require a new acquisition.
+No dark subtraction or additional gain fitting is used. Original projection/flat TIFFs remain unchanged.
+ Position/direction uncertainty is shown explicitly. Existing low-texture data may remain
+at mechanical placements. Standard CT Recon remains separate, and formal Mosaic queues verified tile reconstructions and starts them while subsequent tiles are acquired.
+Normal coverage preview returns X0/X90/Z/R to the frozen UI start values and verifies Idle plus target position.
+Stop/error does not start or continue automatic return.
+
+</details>

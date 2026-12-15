@@ -364,6 +364,8 @@ SourceDataset loadSourceDataset(const QString& sourceJobPath)
     {
         throw std::runtime_error(error.toStdString());
     }
+    if (!ct::hasSupportedReconMethod(dataset.job))
+        throw std::runtime_error("Unsupported reconstruction method in source replay job.");
     dataset.projectionDir = projectionDirFromJob(dataset.job);
     dataset.outputDir = QDir::fromNativeSeparators(dataset.job.value(QStringLiteral("OUTPUT_DIR")).toString());
     if (dataset.projectionDir.isEmpty())

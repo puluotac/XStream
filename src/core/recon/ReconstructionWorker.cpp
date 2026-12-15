@@ -1,3 +1,4 @@
+#include "core/io/ReconstructionRecord.h"
 #include "core/recon/ReconstructionWorker.h"
 
 #include "core/common/GeometryVectorGenerator.h"
@@ -307,7 +308,9 @@ void ReconstructionWorker::process()
             .arg(toString(config_.io.reconMethod))
             .arg(config_.stripe.enable)
             .arg(config_.stripe.level));
+        beginReconstructionRecord(config_);
         const auto finishStopped = [this]() {
+            finishReconstructionRecord(config_, "cancelled", "User stopped reconstruction.");
             emit logMessage(QStringLiteral(">>> Reconstruction stopped."));
             emit reconstructionFinished();
         };
@@ -317,8 +320,7 @@ void ReconstructionWorker::process()
         emit logMessage(QStringLiteral("Recon method dispatch: %1.").arg(toString(config_.io.reconMethod)));
         appendReconDebug(QStringLiteral("worker emitted start logs"));
 
-        if (config_.io.reconMethod == ReconMethod::OfflineFBP
-            || config_.io.reconMethod == ReconMethod::OfflineGridrec)
+        if (config_.io.reconMethod == ReconMethod::OfflineFBP)
         {
             appendReconDebug(QStringLiteral("worker entering OfflineTomoReconstruction"));
             appendReconDebug(QStringLiteral("worker constructing offline callbacks"));
@@ -346,6 +348,7 @@ void ReconstructionWorker::process()
                 finishStopped();
                 return;
             }
+            finishReconstructionRecord(config_, "done");
             emit reconstructionFinished();
             return;
         }
@@ -947,11 +950,15 @@ void ReconstructionWorker::process()
         }
 
         emit logMessage(QStringLiteral("Reconstruction finished in %1 s").arg(timer.elapsed() / 1000.0, 0, 'f', 2));
+        recordActualReconstructionParameters(config_);
+        finishReconstructionRecord(config_, "done");
         emit reconstructionFinished();
     }
     catch (const std::exception& ex)
     {
         appendReconDebug(QStringLiteral("worker caught exception: %1").arg(QString::fromLocal8Bit(ex.what())));
+        try { finishReconstructionRecord(config_, stopRequested_.load() ? "cancelled" : "failed", QString::fromLocal8Bit(ex.what())); }
+        catch (const std::exception &recordError) { emit logMessage(QString::fromUtf8(recordError.what())); }
         emit reconstructionFailed(QString::fromLocal8Bit(ex.what()));
     }
 }

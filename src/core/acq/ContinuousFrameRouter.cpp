@@ -87,12 +87,16 @@ bool ContinuousFrameRouter::submitContinuousFrame(const CameraFrame& frame, QStr
     const int logicalIndex = static_cast<int>(frame.logicalIndex >= 0
         ? frame.logicalIndex
         : routedFrames_.size());
-    const bool cor180 = settings_.flyScan && settings_.autoCor
-        && logicalIndex == settings_.projectionCount;
-    // CT files use the fixed human-readable one-based format.  The logical
-    // frame index remains zero-based in metadata; only the filename index is
-    // shifted.
-    const int fileIndex = cor180 ? -1 : (settings_.flyScan ? logicalIndex + 1 : logicalIndex);
+    if (settings_.flyScan && (logicalIndex != routedFrames_.size() || logicalIndex < 0
+        || logicalIndex >= settings_.projectionCount + (settings_.autoCor ? 1 : 0)))
+    {
+        if (errorMessage) *errorMessage = "Fly stream index is missing, duplicated or outside the plan.";
+        return false;
+    }
+    const auto address = ctFlyFrameAddress(logicalIndex, settings_.projectionCount,
+        settings_.reverseAngle, settings_.autoCor);
+    const bool cor180 = settings_.flyScan && address.reference;
+    const int fileIndex = settings_.flyScan ? address.fileIndex : logicalIndex;
     const QString filePath = cor180
         ? settings_.alignment180Path
         : numberedPath(settings_.flyScan ? settings_.tomoPrefix : settings_.timeSeriesPrefix, fileIndex);
@@ -154,7 +158,10 @@ void ContinuousFrameRouter::continuousCaptureFinished(bool ok, const QString& me
         return;
     }
     stopPreview();
-    emit frameBatchFinished(routedFrames_, ok, message);
+    const bool complete = !settings_.flyScan || routedFrames_.size()
+        == settings_.projectionCount + (settings_.autoCor ? 1 : 0);
+    emit frameBatchFinished(routedFrames_, ok && complete,
+        ok && !complete ? QStringLiteral("Fly stream ended before all planned frames arrived.") : message);
 }
 
 CameraFrame ContinuousFrameRouter::makePreviewFrame(const CameraFrame& source) const

@@ -167,7 +167,7 @@ bool FbpFilter1D::apply(GpuProjectionBatch& batch, cudaStream_t stream)
     }
 
     if (!launchPrepareFbpInput(batch.reconLayout(), devicePaddedReal_,
-        transformCount, detectorWidth_, paddedLength_, stream))
+        transformCount, detectorWidth_, paddedLength_, 0, stream))
     {
         return false;
     }
@@ -191,7 +191,7 @@ bool FbpFilter1D::apply(GpuProjectionBatch& batch, cudaStream_t stream)
     }
 
     return launchExtractFbpOutput(devicePaddedReal_, batch.reconLayout(),
-        transformCount, detectorWidth_, paddedLength_, static_cast<float>(paddedLength_), stream);
+        transformCount, detectorWidth_, paddedLength_, 0, static_cast<float>(paddedLength_), stream);
 }
 
 } // namespace ct

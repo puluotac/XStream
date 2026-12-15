@@ -26,6 +26,7 @@
 #include <cmath>
 #include <iostream>
 #include <algorithm>
+#include <limits>
 
 #include <vector>
 
@@ -349,7 +350,7 @@ int main()
     sessionConfig.ctAcquisitionUi.beginningAngleDeg = -12.5;
     sessionConfig.ctAcquisitionUi.modeIndex = 2;
     sessionConfig.ctAcquisitionUi.savePath = "E:/demo/ct";
-    sessionConfig.ctAcquisitionUi.projectionNum = 1440;
+    sessionConfig.ctAcquisitionUi.projectionNum = std::numeric_limits<int>::max();
     sessionConfig.ctAcquisitionUi.stepFlatGap = 180;
     sessionConfig.ctAcquisitionUi.stepFlatMoveUm = 10000.0;
     sessionConfig.ctAcquisitionUi.stepFlatNum = 2;
@@ -673,6 +674,26 @@ int main()
     {
         std::cerr << "Invalid JSON did not return an error message\n";
         return 10;
+    }
+
+    const QJsonObject retiredMethod{{"RECON_METHOD", "retired-algorithm"}};
+    const QJsonObject retiredConfig{{"IO", retiredMethod}, {"GEOMETRY", QJsonObject{{"VOL_W", 643}}}};
+    if (!invalidFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) return 11;
+    invalidFile.write(QJsonDocument(retiredConfig).toJson());
+    invalidFile.close();
+    if (ct::hasSupportedReconMethod(QJsonObject{{"SETTINGS", retiredMethod}})
+        || ct::hasSupportedReconMethod(QJsonObject{{"SETTINGS", QJsonObject{{"RECON_CONFIG", retiredConfig}}}})
+        || ct::hasSupportedReconMethod(QJsonObject{{"IO", retiredMethod},
+                                                   {"SETTINGS", QJsonObject{{"RECON_METHOD", "OfflineFBP"}}}})
+        || !ct::hasSupportedReconMethod(QJsonObject{{"SETTINGS", QJsonObject{{"RECON_METHOD", "OfflineFBP"}}}})
+        || ct::AppConfig::tryLoadFromJsonFile(invalidPath, &loadedConfig, &invalidError)
+        || !ct::AppConfig::tryLoadFromJsonFile(invalidPath, &loadedConfig, &invalidError, true)
+        || loadedConfig.geometry.volW != 643 || loadedConfig.io.reconMethod != ct::ReconMethod::OfflineFBP
+        || ct::parseReconMethod("offline-fbp") != ct::ReconMethod::OfflineFBP
+        || ct::parseReconMethod("realtime-fbp") != ct::ReconMethod::RealTimeFBP)
+    {
+        std::cerr << "Unsupported reconstruction method was executed or session fields were lost\n";
+        return 11;
     }
 
     const auto vectors = ct::GeometryVectorGenerator::createParallel3dVectors(defaults.geometry);

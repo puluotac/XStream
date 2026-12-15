@@ -33,12 +33,12 @@ bool launchCropPaganinOutputY(const float* paddedInput, float* rawAngleMajor,
     float clampMin, cudaStream_t stream);
 
 bool launchPrepareFbpInput(const float* reconLayout, float* paddedInput,
-    int transformCount, int width, int paddedLength, cudaStream_t stream);
+    int transformCount, int width, int paddedLength, int edgeExtendPx, cudaStream_t stream);
 
 bool launchMultiplyFbpSpectrum(cufftComplex* spectrum, const float* filterSpectrum,
     int transformCount, int spectrumLength, cudaStream_t stream);
 
 bool launchExtractFbpOutput(const float* paddedOutput, float* reconLayout,
-    int transformCount, int width, int paddedLength, float scale, cudaStream_t stream);
+    int transformCount, int outputWidth, int paddedLength, int sourceOffset, float scale, cudaStream_t stream);
 
 } // namespace ct

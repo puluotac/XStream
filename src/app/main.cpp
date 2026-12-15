@@ -1,4 +1,5 @@
 #include "ui/MainWindow.h"
+#include "ui/InputWheelGuard.h"
 
 #include <QApplication>
 #include <QDateTime>
@@ -34,6 +35,8 @@ void writeStartupTrace(const QString& text)
 int main(int argc, char* argv[])
 {
     QApplication app(argc, argv);
+    ct::InputWheelGuard inputWheelGuard;
+    app.installEventFilter(&inputWheelGuard);
     writeStartupTrace(QStringLiteral("main enter; QApplication constructed"));
     qRegisterMetaType<cv::Mat>("cv::Mat");
     writeStartupTrace(QStringLiteral("metatypes registered; constructing MainWindow"));
@@ -48,7 +51,19 @@ int main(int argc, char* argv[])
             auto* tabs = page->parentWidget()->parentWidget();
             if (auto* tab = qobject_cast<QTabWidget*>(tabs)) tab->setCurrentWidget(page);
             window->grab().save(qEnvironmentVariable("CT_UI_SMOKE") + "/mosaic_ui.png");
-            if (qEnvironmentVariableIsSet("CT_MOSAIC_QUEUE_TEST")) window->runMosaicQueueSmoke();
+            auto* reconTabs = window->findChild<QTabWidget*>("reconstructionTabs");
+            auto* reconPage = window->findChild<QWidget*>("mosaicReconstructionPage");
+            if (!reconTabs || !reconPage || reconTabs->count() != 2 || page->isAncestorOf(reconPage)
+                || window->findChild<QWidget*>("projectionPreviewPage")) {
+                app.exit(7); return;
+            }
+            reconTabs->setCurrentWidget(reconPage);
+            window->grab().save(qEnvironmentVariable("CT_UI_SMOKE") + "/mosaic_reconstruction_ui.png");
+            if (qEnvironmentVariableIsSet("CT_MOSAIC_ACQUISITION_TEST")) window->runMosaicAcquisitionSmoke();
+            else if (qEnvironmentVariableIsSet("CT_MOSAIC_STITCH_TEST")) window->runMosaicStitchSmoke();
+            else if (qEnvironmentVariableIsSet("CT_MANUAL_OUTPUT_TEST")) window->runManualOutputSmoke();
+            else if (qEnvironmentVariableIsSet("CT_VALIDATE_RECON_INPUTS")) window->runLegacyInputValidation();
+            else if (qEnvironmentVariableIsSet("CT_PROJECTION_PREVIEW_TEST")) window->runProjectionPreviewSmoke();
             else QTimer::singleShot(300, window.get(), &QWidget::close);
         });
     }

@@ -1,3 +1,4 @@
+#include "core/io/ReconstructionRecord.h"
 #include "core/save/SaveWorker.h"
 
 #include "core/recon/IReconstructionVolume.h"
@@ -96,7 +97,8 @@ void SaveWorker::process()
             QDir().mkpath(request_.config.io.saveDir);
         }
 
-        request_.config.saveToJsonFile(saveDir.filePath("recon_params.json"));
+        beginReconstructionRecord(request_.config);
+        recordActualReconstructionParameters(request_.config);
 
         float globalMin = request_.useDisplayWindow ? request_.displayMin : 0.0f;
         float globalMax = request_.useDisplayWindow ? request_.displayMax : 0.0f;
@@ -170,10 +172,13 @@ void SaveWorker::process()
         {
             emit logMessage(QStringLiteral(">>> Save stopped."));
         }
+        finishReconstructionRecord(request_.config, stopRequested_.load() ? "cancelled" : "done");
         emit saveFinished();
     }
     catch (const std::exception& ex)
     {
+        try { finishReconstructionRecord(request_.config, "failed", QString::fromLocal8Bit(ex.what())); }
+        catch (const std::exception &recordError) { emit logMessage(QString::fromUtf8(recordError.what())); }
         emit saveFailed(QString::fromLocal8Bit(ex.what()));
     }
 }

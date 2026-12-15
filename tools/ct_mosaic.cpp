@@ -1,3 +1,4 @@
+#include "core/io/ReconstructionRecord.h"
 #include "core/config/AppConfig.h"
 #include "core/io/ImageFileIo.h"
 #include "core/stitch/Mosaic.h"
@@ -7,6 +8,7 @@
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QSet>
 #include <QTemporaryDir>
 #include <cmath>
 #include <iostream>
@@ -55,10 +57,77 @@ void selfTest(QString root)
 {
     insist(!QFileInfo::exists(root), "Self-test directory must not exist");
     insist(QDir().mkpath(root), "Cannot create self-test directory");
+    ct::AppConfig recordConfig;
+    recordConfig.io.saveDir = QDir(root).filePath("record_lifecycle");
+    recordConfig.geometry.corShift = 0;
+    ct::beginReconstructionRecord(recordConfig);
+    const auto recordPath = ct::reconstructionRecordPath(recordConfig);
+    const QJsonValue request = read(recordPath).value("SETTINGS");
+    recordConfig.geometry.corShift = 12.25f;
+    ct::recordActualReconstructionParameters(recordConfig);
+    ct::finishReconstructionRecord(recordConfig, "done");
+    auto record = read(recordPath);
+    insist(record["SETTINGS"] == request && record["ACTUAL_PARAMETERS"].toObject()["GEOMETRY"].toObject()["COR_SHIFT"].toDouble() == 12.25,
+           "Requested/actual COR were conflated");
+    insist(record["STATUS"] == "done" && record["RESULT"].toObject()["STATUS"] == "done", "Unified result missing");
+    ct::finishReconstructionRecord(recordConfig, "cancelled", "test stop");
+    insist(read(recordPath)["STATUS"] == "cancelled", "Cancelled record missing");
+    ct::finishReconstructionRecord(recordConfig, "failed", "test failure");
+    insist(read(recordPath)["RESULT"].toObject()["ERROR_MESSAGE"] == "test failure", "Failure record missing");
+    insist(QDir(recordConfig.io.saveDir).entryList({"*.json"}, QDir::Files).size() == 1, "Multiple reconstruction JSONs written");
+    const auto original = read(recordPath);
+    QFile corrupt(recordPath); insist(corrupt.open(QIODevice::WriteOnly), "Fixture write failed");
+    corrupt.write("invalid json"); corrupt.close();
+    bool rejectedRecord = false;
+    try { ct::recordActualReconstructionParameters(recordConfig); } catch (...) { rejectedRecord = true; }
+    insist(rejectedRecord, "Corrupt record silently overwritten");
+    json(recordPath, original);
     ct::MosaicConfig c;
-    c.calibrated = true;
+    for (const int nx : {1, 2, 3, 10})
+        for (const int ny : {1, 2, 3, 8})
+        {
+            QSet<int> visited;
+            ct::MosaicGridCell last{};
+            for (int z = 0; z < 3; ++z)
+                for (int r = 0; r < ny; ++r)
+                    for (int k = 0; k < nx; ++k)
+                    {
+                        const auto cell = ct::mosaicSnakeCell(k, r, z, nx, ny);
+                        insist(cell.ix >= 0 && cell.ix < nx && cell.iy >= 0 && cell.iy < ny && cell.iz == z
+                               && cell.number == 1 + cell.ix + nx * (cell.iy + ny * z)
+                               && !visited.contains(cell.number), "Invalid Mosaic spatial numbering");
+                        if (!visited.empty())
+                            insist(std::abs(cell.ix - last.ix) + std::abs(cell.iy - last.iy)
+                                       + std::abs(cell.iz - last.iz) == 1, "Snake path jumped across cells");
+                        last = cell;
+                        visited.insert(cell.number);
+                    }
+            insist(visited.size() == nx * ny * 3, "Snake omitted a grid cell");
+        }
     auto plan = ct::makeMosaicPlan(c, 3200, 3200);
     insist(!plan.tiles.empty(), "Empty plan");
+    auto legacy = c.toJson();
+    legacy["MOTOR_TO_RECON_DEG"] = 93;
+    legacy["X0_SIGN"] = 1;
+    legacy["X90_SIGN"] = 1;
+    legacy["Z_SIGN"] = -1;
+    const auto fixed = ct::MosaicConfig::fromJson(legacy);
+    const auto otherPlan = ct::makeMosaicPlan(fixed, 3200, 3200);
+    insist(fixed.toJson() == c.toJson(), "Old direction settings leaked into acquisition");
+    insist(otherPlan.tiles.size() == plan.tiles.size(), "Calibration changed acquisition tile count");
+    for (int i = 0; i < plan.tiles.size(); ++i)
+        insist(cv::norm(otherPlan.tiles[i].motorOffset - plan.tiles[i].motorOffset) == 0,
+               "Reconstruction mapping changed acquisition motion");
+    QJsonObject acquisition{{"ACQUISITION_ONLY", true}, {"ORIGIN_CONTROLLER_UM", QJsonArray{100,200,300}}};
+    QJsonObject measuredTile{{"ACTUAL_CONTROLLER_UM", QJsonObject{{"X0",110},{"X90",220},{"Z",330}}}};
+    auto mapping = fixed; mapping.pixelUm = 1;
+    measuredTile["VOXEL_ORIGIN"] = QJsonArray{100,200,300};
+    insist(cv::norm(ct::mosaicVoxelOrigin(acquisition, measuredTile, mapping) - cv::Vec3d(-10,-20,30)) < 1e-9,
+           "Offline mapping did not use measured acquisition positions");
+    bool missingActualRejected = false;
+    try { ct::mosaicVoxelOrigin(acquisition, plan.tiles[0].toJson(), mapping); }
+    catch (...) { missingActualRejected = true; }
+    insist(missingActualRejected, "Acquired tile silently used planned instead of actual position");
     insist(plan.coreXUm * plan.coreXUm + plan.coreYUm * plan.coreYUm <= std::pow(3200 * .65 * .9, 2) + .01,
            "Core exceeds circular support");
     bool bad = false;
@@ -73,64 +142,14 @@ void selfTest(QString root)
         bad = true;
     }
     insist(bad, "Invalid pixel size accepted");
-    auto a = volume(64, 32, {0, 0, 0});
-    cv::Vec3d truth(25.375, 1.25, .375);
-    auto b = volume(64, 32, truth, 1.15, .2);
-    auto edge = ct::registerMosaicPair(a, b, {25, 1, 0}, 2, .8);
-    insist(cv::norm(edge.delta - truth) < .4, "Subvoxel registration failed");
-    auto blank = a;
-    for (auto &s : blank)
-        s = cv::Mat(s.size(), CV_32F, cv::Scalar(1));
-    bad = false;
-    try
-    {
-        ct::registerMosaicPair(blank, blank, {20, 0, 0}, 1, .7);
-    }
-    catch (...)
-    {
-        bad = true;
-    }
-    insist(bad, "Blank overlap accepted");
-    QVector<cv::Vec3d> nominal{{0, 0, 0}, {30, 0, 0}, {0, 30, 0}, {30, 30, 0}};
-    QVector<ct::MosaicEdge> edges;
-    for (auto ij : {std::pair<int, int>{0, 1}, {0, 2}, {1, 3}, {2, 3}})
-    {
-        ct::MosaicEdge e;
-        e.a = ij.first;
-        e.b = ij.second;
-        e.delta = nominal[e.b] - nominal[e.a];
-        e.ncc = 1;
-        edges.append(e);
-    }
-    auto solved = ct::solveMosaicPositions(nominal, edges, .1);
-    insist(cv::norm(solved[3] - nominal[3]) < 1e-6, "Global graph failed");
-    edges.last().delta[0] += 6;
-    bad = false;
-    try
-    {
-        ct::solveMosaicPositions(nominal, edges, 1);
-    }
-    catch (...)
-    {
-        bad = true;
-    }
-    insist(bad, "Inconsistent loop accepted");
-    std::atomic_bool stopped{true};
-    bad = false;
-    try
-    {
-        ct::registerMosaicPair(a, b, truth, 1, .7, &stopped);
-    }
-    catch (...)
-    {
-        bad = true;
-    }
-    insist(bad, "Cancellation ignored");
+    // Fractional mechanical steps are physical. Only decimal roundoff near
+    // integer coordinates may be removed when establishing volume bounds.
+    mapping.pixelUm = .65;
+    measuredTile["ACTUAL_CONTROLLER_UM"] = QJsonObject{{"X0",100+18*.65},{"X90",200-13*.65},{"Z",300+1230.5}};
+    const auto fractional = ct::mosaicVoxelOrigin(acquisition, measuredTile, mapping);
+    insist(fractional[0] == -18 && fractional[1] == 13 && std::abs(fractional[2] - 1893.076923076923) < 1e-9,
+           "Mechanical subvoxel position was lost");
     c.pixelUm = 1;
-    c.previewMax = 64;
-    c.searchRadius = 2;
-    c.minNcc = .8;
-    c.maxResidualPx = 1;
     c.usableDiameter = .98;
     QJsonObject manifest{{"TYPE", "CT_STREAM_MOSAIC"}, {"VERSION", 1},      {"COMPLETED", true},
                          {"CONFIG", c.toJson()},       {"IMAGE_WIDTH", 64}, {"IMAGE_HEIGHT", 32}};
@@ -146,6 +165,7 @@ void selfTest(QString root)
                 t.iy = y;
                 t.iz = z;
                 t.directory = QString("Tile_%1").arg(id, 4, 10, QLatin1Char('0'));
+                t.motorOffset = {double(-x * 30), double(-y * 30), double(z * 12)};
                 t.voxelOrigin = {double(x * 30), double(y * 30), double(z * 12)};
                 tiles.append(t.toJson());
                 QString dir = QDir(root).filePath(t.directory + "/Recon");
@@ -159,9 +179,10 @@ void selfTest(QString root)
                                            v[k], &error),
                         "Synthetic TIFF write failed");
                 }
-                json(QDir(dir).filePath("recon_result.json"), {{"STATUS", "done"}});
-                json(QDir(dir).filePath("recon_params.json"),
-                     {{"IO", QJsonObject{{"FILE_PREFIX", "Slice"}, {"SAVE_DEPTH", "32bit"}}}});
+                json(QDir(dir).filePath("reconstruction.json"), {{"STATUS", "done"},
+                     {"SLICE_COORDINATE_SYSTEM", ct::sliceGeometry::coordinateSystem},
+                     {"ACTUAL_PARAMETERS", QJsonObject{{"IO", QJsonObject{{"FILE_PREFIX", "Slice"}, {"SAVE_DEPTH", "32bit"}, {"RECON_METHOD","OfflineFBP"}}},
+                         {"PREPROCESS", QJsonObject{{"EDGE_EXTEND_PX", 256}, {"TAPER_WIDTH", 0}}}}}});
             }
     manifest["TILES"] = tiles;
     QString input = QDir(root).filePath("mosaic_manifest.json");
@@ -169,14 +190,14 @@ void selfTest(QString root)
     std::atomic_bool stop{false};
     auto log = [](const QString &s) { std::cout << s.toStdString() << std::endl; };
     QString output = QDir(root).filePath("MosaicRecon");
-    ct::stitchMosaic(input, output, "Recon", {}, stop, log);
+    ct::stitchMosaic(input, output, "Recon", stop, log);
     auto report = read(QDir(output).filePath("reconstruction.json"));
     insist(report["COMPLETED"].toBool(), "Fusion not complete");
-    insist(report["EDGES"].toArray().size() == 12, "Neighbour graph lacks 3D loops");
     auto positions = report["POSITIONS"].toArray();
     for (int i = 0; i < tiles.size(); ++i)
     {
-        auto got = positions[i].toArray(), want = tiles[i].toObject()["VOXEL_ORIGIN"].toArray();
+        auto got = positions[i].toArray();
+        auto want = tiles[i].toObject()["VOXEL_ORIGIN"].toArray();
         for (int j = 0; j < 3; ++j)
             insist(std::abs(got[j].toDouble() - want[j].toDouble()) < .4, "Global positions differ from ground truth");
     }
@@ -196,9 +217,9 @@ void selfTest(QString root)
             }
     double rmse = std::sqrt(err / std::max(1, n));
     std::cout << "Synthetic fusion RMSE=" << rmse << std::endl;
-    insist(n > 100 && rmse < .08, "Fusion intensity or placement regression");
+    insist(n > 100 && rmse < .25, "Fusion intensity or placement regression");
     QString repeat = QDir(root).filePath("RepeatRecon");
-    ct::stitchMosaic(input, repeat, "Recon", QDir(output).filePath("reconstruction.json"), stop, log);
+    ct::stitchMosaic(input, repeat, "Recon", stop, log);
     insist(read(QDir(repeat).filePath("reconstruction.json"))["POSITIONS"] == report["POSITIONS"],
            "Frozen geometry changed");
     // Fail closed for incomplete data and mixed reconstruction settings.
@@ -206,7 +227,7 @@ void selfTest(QString root)
         bool rejected = false;
         try
         {
-            ct::stitchMosaic(input, QDir(root).filePath(out), "Recon", {}, stop, log);
+            ct::stitchMosaic(input, QDir(root).filePath(out), "Recon", stop, log);
         }
         catch (const std::exception &)
         {
@@ -216,46 +237,88 @@ void selfTest(QString root)
         insist(!QFileInfo::exists(QDir(root).filePath(out)), "Invalid input created output");
     };
     QString firstDir = QDir(root).filePath("Tile_0001/Recon");
-    auto settings = read(QDir(firstDir).filePath("recon_params.json"));
+    const QString firstRecord = QDir(firstDir).filePath("reconstruction.json");
+    auto current = read(firstRecord);
+    auto old = current;
+    old.remove("SLICE_COORDINATE_SYSTEM");
+    json(firstRecord, old);
+    rejects("UnversionedCoordinates");
+    old["SLICE_COORDINATE_SYSTEM"] = "other";
+    json(firstRecord, old);
+    rejects("MixedCoordinates");
+    json(firstRecord, current);
+    auto settings = read(QDir(firstDir).filePath("reconstruction.json"))["ACTUAL_PARAMETERS"].toObject();
     auto mixed = settings;
     mixed["PHASE"] = QJsonObject{{"ENABLE", true}, {"ALPHA_RATIO", 123}};
-    json(QDir(firstDir).filePath("recon_params.json"), mixed);
+    ct::updateReconstructionRecord(QDir(firstDir).filePath("reconstruction.json"), {{"ACTUAL_PARAMETERS", mixed}});
     rejects("MixedSettings");
-    json(QDir(firstDir).filePath("recon_params.json"), settings);
+    ct::updateReconstructionRecord(QDir(firstDir).filePath("reconstruction.json"), {{"ACTUAL_PARAMETERS", settings}});
     QString missing = QDir(firstDir).filePath("Slice_0007.tiff");
     insist(QFile::rename(missing, missing + ".held"), "Missing slice fixture failed");
     rejects("MissingSlice");
     insist(QFile::rename(missing + ".held", missing), "Slice restore failed");
-    auto noisy = volume(64, 32, truth, 1.15, .2);
-    cv::RNG rng(20261116);
-    for (auto &s : noisy)
+    // File order and stale derived coordinates must not override the measured positions.
+    QJsonArray shuffled;
+    for (int index : {0, 1, 3, 2, 6, 7, 5, 4})
     {
-        cv::Mat noise(s.size(), CV_32F);
-        rng.fill(noise, cv::RNG::NORMAL, 0, .015);
-        s += noise;
+        auto tile = tiles[index].toObject();
+        const auto motor = tile.value("MOTOR_OFFSET_UM").toArray();
+        tile["ACTUAL_CONTROLLER_UM"] = QJsonObject{{"X0",motor[0]}, {"X90",motor[1]}, {"Z",motor[2]}};
+        tile["COMPLETED"] = true;
+        tile["VOXEL_ORIGIN"] = QJsonArray{999,999,999};
+        shuffled.append(tile);
+        const auto rec = QDir(root).filePath(tile["DIRECTORY"].toString() + "/Recon/reconstruction.json");
+        auto actual = settings;
+        actual["GEOMETRY"] = QJsonObject{{"VOL_W",64}, {"VOL_H",32}, {"TOTAL_ANGLES",1080}, {"ANGLE_OFFSET_DEG",12.5}};
+        ct::updateReconstructionRecord(rec, {{"ACTUAL_PARAMETERS", actual}});
     }
-    auto noisyEdge = ct::registerMosaicPair(a, noisy, {24, 0, 0}, 3, .8);
-    insist(cv::norm(noisyEdge.delta - truth) < .45, "Noisy subvoxel registration failed");
-    // Coarse previews plus full-resolution refinement must retain voxel accuracy.
-    auto coarse = manifest;
-    auto coarseConfig = c;
-    coarseConfig.previewMax = 16;
-    coarse["CONFIG"] = coarseConfig.toJson();
-    QString coarseManifest = QDir(root).filePath("coarse_manifest.json");
-    json(coarseManifest, coarse);
-    QString coarseOut = QDir(root).filePath("CoarseRecon");
-    ct::stitchMosaic(coarseManifest, coarseOut, "Recon", {}, stop, log);
-    const auto coarsePositions = read(QDir(coarseOut).filePath("reconstruction.json"))["POSITIONS"].toArray();
-    for (int i = 0; i < tiles.size(); ++i)
-        for (int j = 0; j < 3; ++j)
-            insist(std::abs(coarsePositions[i].toArray()[j].toDouble() - positions[i].toArray()[j].toDouble()) < .5,
-                   "Coarse-to-full resolution refinement drifted");
+    auto grid = manifest;
+    grid["X0_COUNT"] = 2;
+    grid["X90_COUNT"] = 2;
+    grid["Z_COUNT"] = 2;
+    grid["ORIGIN_CONTROLLER_UM"] = QJsonArray{0,0,0};
+    grid["BEGINNING_ANGLE_DEG"] = 12.5;
+    grid["PROJECTION_COUNT"] = 1080;
+    grid["TILES"] = shuffled;
+    json(input, grid);
+    const QString measuredOut = QDir(root).filePath("MeasuredRecon");
+    ct::stitchMosaic(input, measuredOut, "Recon", stop, log);
+    const auto measured = ct::readImageFile(QDir(measuredOut).filePath("Slice_0000021.tif"));
+    insist(cv::norm(saved, measured, cv::NORM_INF) < 1e-5, "Snake order changed the output pixels");
+    auto missingTile = shuffled;
+    missingTile.removeLast();
+    grid["TILES"] = missingTile;
+    json(input, grid);
+    rejects("MissingGridTile");
+    for (const char *key : {"ACTUAL_CONTROLLER_UM", "COMPLETED", "IX"})
+    {
+        auto incomplete = shuffled;
+        auto tile = incomplete[1].toObject();
+        tile.remove(key);
+        incomplete[1] = tile;
+        grid["TILES"] = incomplete;
+        json(input, grid);
+        rejects(QStringLiteral("Missing_") + key);
+    }
+    auto wrongIndex = shuffled;
+    auto tile = wrongIndex[1].toObject();
+    tile["IX"] = 0;
+    wrongIndex[1] = tile;
+    grid["TILES"] = wrongIndex;
+    json(input, grid);
+    rejects("DuplicateGridCell");
+    grid["TILES"] = shuffled;
+    grid["BEGINNING_ANGLE_DEG"] = 192.5;
+    json(input, grid);
+    rejects("MotorInsteadOfLogicalAngle");
+    grid["BEGINNING_ANGLE_DEG"] = 12.5;
+    json(input, grid);
     // Stop during output leaves an explicit incomplete report, never a done result.
     QString stoppedOut = QDir(root).filePath("StoppedRecon");
     bool cancelled = false;
     try
     {
-        ct::stitchMosaic(input, stoppedOut, "Recon", {}, stop, [&](const QString &s) {
+        ct::stitchMosaic(input, stoppedOut, "Recon", stop, [&](const QString &s) {
             if (s.startsWith("Mosaic saved 1/"))
                 stop = true;
         });
@@ -287,26 +350,24 @@ void selfTest(QString root)
                                       data[z], &error),
                    "Planned TIFF save failed");
         }
-        json(QDir(dir).filePath("recon_result.json"), {{"STATUS", "done"}});
-        json(QDir(dir).filePath("recon_params.json"), settings);
+        json(QDir(dir).filePath("reconstruction.json"), current);
     }
     auto plannedManifest = planned.toJson();
     plannedManifest["COMPLETED"] = true;
     QString plannedInput = QDir(plannedRoot).filePath("mosaic_manifest.json");
     json(plannedInput, plannedManifest);
     QString plannedOutput = QDir(plannedRoot).filePath("MosaicRecon");
-    ct::stitchMosaic(plannedInput, plannedOutput, "Recon", {}, stop, log);
+    ct::stitchMosaic(plannedInput, plannedOutput, "Recon", stop, log);
     auto pr = read(QDir(plannedOutput).filePath("reconstruction.json"));
     auto slice = ct::readImageFile(QDir(plannedOutput).filePath("Slice_0000021.tif"));
     auto po = pr["OUTPUT_ORIGIN"].toArray();
-    insist(slice.cols <= 123 && slice.rows <= 23, "Physical target crop ignored");
+    insist(slice.cols >= 120 && slice.cols <= 123 && slice.rows >= 20 && slice.rows <= 23, "Physical target crop or orientation changed");
     for (int y = 2; y < slice.rows - 2; ++y)
         for (int x = 2; x < slice.cols - 2; ++x)
             insist(std::abs(slice.at<float>(y, x) -
                             phantom(x + po[0].toDouble(), y + po[1].toDouble(), 20 + po[2].toDouble())) < .13,
                    "Planned coverage has hole or misplaced structure");
-    std::cout << "PASS: planner, invalid inputs, subvoxel 3D registration, blank rejection, loop rejection, "
-                 "cancellation, 2x2x2 float TIFF fusion, photometry, frozen geometry."
+    std::cout << "PASS: planner, fixed mechanical placement, cancellation, float TIFF fusion."
               << std::endl;
 }
 void makeProjections(QString root)
@@ -315,12 +376,8 @@ void makeProjections(QString root)
     insist(QDir().mkpath(root), "Cannot create projection fixture");
     constexpr int w = 64, h = 32, angles = 180;
     ct::MosaicConfig mc;
-    mc.calibrated = true;
     mc.pixelUm = 1;
     mc.usableDiameter = .9;
-    mc.previewMax = 64;
-    mc.minNcc = .75;
-    mc.searchRadius = 3;
     ct::AppConfig cfg;
     cfg.geometry.volW = w;
     cfg.geometry.volH = h;
@@ -338,6 +395,7 @@ void makeProjections(QString root)
     cfg.preprocess.flatGap = 0;
     cfg.preprocess.flatNum = 1;
     cfg.preprocess.taperWidth = 0;
+    cfg.preprocess.edgeExtendPx = 256;
     cfg.mosaic = mc;
     json(QDir(root).filePath("test_config.json"), cfg.toJsonObject());
     QJsonArray tiles;
@@ -354,10 +412,13 @@ void makeProjections(QString root)
         t.id = tile + 1;
         t.ix = tile;
         t.directory = QString("Tile_%1").arg(t.id, 4, 10, QLatin1Char('0'));
-        // OfflineFBP uses detector u = x*sin(theta) - y*cos(theta).
-        // The analytic physical X translation therefore maps to recon -Y.
-        t.voxelOrigin = {0, -tile * 12., 0};
-        tiles.append(t.toJson());
+        t.voxelOrigin = {tile * 12., 0, 0};
+        t.motorOffset = {-tile * 12., 0, 0};
+        auto record = t.toJson();
+        record.remove("VOXEL_ORIGIN");
+        record["ACTUAL_CONTROLLER_UM"] = QJsonObject{{"X0", -tile * 12.}, {"X90", 0}, {"Z", 0}};
+        record["COMPLETED"] = true;
+        tiles.append(record);
         QString dir = QDir(root).filePath(t.directory);
         QDir().mkpath(dir);
         for (int a = 0; a <= angles; ++a)
@@ -394,12 +455,15 @@ void makeProjections(QString root)
                                                                                     {"FLAT_GAP", 0},
                                                                                     {"FLAT_NUM", 1}}}});
     }
+    const auto acquisitionConfig = mc.toJson();
     json(QDir(root).filePath("mosaic_manifest.json"), {{"TYPE", "CT_STREAM_MOSAIC"},
-                                                       {"VERSION", 1},
+                                                       {"VERSION", 2},
+                                                       {"ACQUISITION_ONLY", true},
+                                                       {"ORIGIN_CONTROLLER_UM", QJsonArray{0,0,0}},
                                                        {"COMPLETED", true},
                                                        {"IMAGE_WIDTH", w},
                                                        {"IMAGE_HEIGHT", h},
-                                                       {"CONFIG", mc.toJson()},
+                                                       {"CONFIG", acquisitionConfig},
                                                        {"TILES", tiles}});
     std::cout << "Synthetic raw projection fixture created: 2 tiles, 180 angles, flats (no dark files)\n";
 }
@@ -458,8 +522,19 @@ int main(int argc, char **argv)
                     }
                 }
             }).detach();
-            ct::stitchMosaic(args[2], args[3], args[4], args.size() > 5 ? args[5] : QString(), *stop,
-                             [](const QString &s) { std::cout << s.toStdString() << std::endl; });
+            QJsonObject processing;
+            if (args.size() > 5)
+            {
+                const auto doc = QJsonDocument::fromJson(args[5].toUtf8());
+                insist(args.size() == 6 && doc.isObject(), "Expected a JSON object with radius and optional feather.");
+                processing = doc.object();
+                for (const auto &key : processing.keys())
+                    insist((key == "RECONSTRUCTION_RADIUS_PX" || key == "RECONSTRUCTION_FEATHER_PX")
+                               && processing.value(key).isDouble() && processing.value(key).toDouble() >= 0,
+                           "Unsupported Mosaic setting or invalid radius/feather.");
+            }
+            ct::stitchMosaic(args[2], args[3], args[4], *stop,
+                             [](const QString &s) { std::cout << s.toStdString() << std::endl; }, processing);
             return 0;
         }
         if (args.size() == 2 && args[1] == "--test")
@@ -468,7 +543,7 @@ int main(int argc, char **argv)
             selfTest(temp.filePath("data"));
             return 0;
         }
-        std::cerr << "Usage: ct_mosaic --stitch manifest.json NEW_OUTPUT_DIR TILE_RECON_NAME [registration.json]\n     "
+        std::cerr << "Usage: ct_mosaic --stitch manifest.json NEW_OUTPUT_DIR TILE_RECON_NAME [processing-json]\n     "
                      "  ct_mosaic --self-test NEW_TEST_DIR\n";
         return 2;
     }

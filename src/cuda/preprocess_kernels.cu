@@ -209,26 +209,32 @@ __global__ void cropPaganinOutputYKernel(const float* paddedInput, float* rawAng
 }
 
 __global__ void prepareFbpInputKernel(const float* reconLayout, float* paddedInput,
-    int transformCount, int width, int paddedLength)
+    int transformCount, int width, int paddedLength, int edgeExtendPx)
 {
     const size_t totalCount = static_cast<size_t>(transformCount) * paddedLength;
     for (size_t index = linearThreadIndex(); index < totalCount; index += linearThreadStride())
     {
         const int x = static_cast<int>(index % paddedLength);
         const int transform = static_cast<int>(index / paddedLength);
-        paddedInput[index] = (x < width) ? reconLayout[static_cast<size_t>(transform) * width + x] : 0.0f;
+        const int sourceX = x - edgeExtendPx;
+        // Symmetric edge extension. The endpoint values are held constant;
+        // tapering, when requested, is applied before this kernel.
+        const int clampedX = max(0, min(width - 1, sourceX));
+        paddedInput[index] = (x < width + 2 * edgeExtendPx)
+            ? reconLayout[static_cast<size_t>(transform) * width + clampedX]
+            : 0.0f;
     }
 }
 
 __global__ void extractFbpOutputKernel(const float* paddedOutput, float* reconLayout,
-    int transformCount, int width, int paddedLength, float scale)
+    int transformCount, int outputWidth, int paddedLength, int sourceOffset, float scale)
 {
-    const size_t totalCount = static_cast<size_t>(transformCount) * width;
+    const size_t totalCount = static_cast<size_t>(transformCount) * outputWidth;
     for (size_t index = linearThreadIndex(); index < totalCount; index += linearThreadStride())
     {
-        const int x = static_cast<int>(index % width);
-        const int transform = static_cast<int>(index / width);
-        reconLayout[index] = paddedOutput[static_cast<size_t>(transform) * paddedLength + x] / scale;
+        const int x = static_cast<int>(index % outputWidth);
+        const int transform = static_cast<int>(index / outputWidth);
+        reconLayout[index] = paddedOutput[static_cast<size_t>(transform) * paddedLength + x + sourceOffset] / scale;
     }
 }
 
@@ -331,12 +337,12 @@ bool launchCropPaganinOutputY(const float* paddedInput, float* rawAngleMajor,
 }
 
 bool launchPrepareFbpInput(const float* reconLayout, float* paddedInput,
-    int transformCount, int width, int paddedLength, cudaStream_t stream)
+    int transformCount, int width, int paddedLength, int edgeExtendPx, cudaStream_t stream)
 {
     const size_t totalCount = static_cast<size_t>(transformCount) * paddedLength;
     cudaGetLastError();
     prepareFbpInputKernel<<<makeGrid(totalCount), kKernelBlockSize, 0, stream>>>(
-        reconLayout, paddedInput, transformCount, width, paddedLength);
+        reconLayout, paddedInput, transformCount, width, paddedLength, edgeExtendPx);
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
@@ -351,12 +357,12 @@ bool launchMultiplyFbpSpectrum(cufftComplex* spectrum, const float* filterSpectr
 }
 
 bool launchExtractFbpOutput(const float* paddedOutput, float* reconLayout,
-    int transformCount, int width, int paddedLength, float scale, cudaStream_t stream)
+    int transformCount, int outputWidth, int paddedLength, int sourceOffset, float scale, cudaStream_t stream)
 {
-    const size_t totalCount = static_cast<size_t>(transformCount) * width;
+    const size_t totalCount = static_cast<size_t>(transformCount) * outputWidth;
     cudaGetLastError();
     extractFbpOutputKernel<<<makeGrid(totalCount), kKernelBlockSize, 0, stream>>>(
-        paddedOutput, reconLayout, transformCount, width, paddedLength, scale);
+        paddedOutput, reconLayout, transformCount, outputWidth, paddedLength, sourceOffset, scale);
     return cudaPeekAtLastError() == cudaSuccess;
 }
 

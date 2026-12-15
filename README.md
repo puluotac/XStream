@@ -25,11 +25,17 @@ ctest --test-dir build/vs2022-release --output-on-failure -C Release
 
 - Folder-based projection input for reconstruction.
 - Real-time FBP path with CPU full volume + GPU slab processing.
-- Offline FBP and Offline Gridrec production paths.
-- Flat/dark correction, log/linear preprocessing, taper, FFT-based COR.
+- Offline FBP with a temporary projection store on disk and GPU reconstruction in Z chunks.
+- Flat/dark correction, optional Paganin phase retrieval, edge extension and FFT-based COR.
 - Kinetix/PVCAM capture and live preview controls.
 - Kohzu ARIES motor UI for sample and detector axes.
-- Concurrent 16-bit TIFF slice output with configurable writer thread count.
+- Concurrent TIFF output with a configurable writer count. Ordinary CT defaults to 16-bit output.
+- [BL16U2 Mosaic](docs/mosaic_ct.md) step/fly acquisition and float32 OfflineFBP stitching with measured motor positions and multi-slice rigid XY registration.
+
+OfflineFBP now uses the same detector axes as real-time FBP. The new offline
+slice orientation is the old orientation rotated 90 degrees clockwise.
+Reconstruct older Mosaic tiles from the original projections before combining
+them with new tiles. See [validation results](docs/mosaic_validation.md).
 
 Large CT datasets, build products, deployed DLLs, and reconstruction outputs are
 intentionally excluded from Git. See `docs/agent_notes.md` for current engineering

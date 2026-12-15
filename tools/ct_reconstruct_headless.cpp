@@ -53,7 +53,9 @@ bool parseMethodOption(int argc, char** argv, int& index, ct::ReconMethod* outVa
     }
 
     const QString value = QString::fromLocal8Bit(argv[index + 1]);
-    *outValue = ct::reconMethodFromString(value);
+    const auto method = ct::parseReconMethod(value);
+    if (!method) return false;
+    *outValue = *method;
     ++index;
     return true;
 }
@@ -67,7 +69,7 @@ void printUsage()
         << "  --batch N     Override BATCH_SIZE.\n"
         << "  --z N         Override Z_CHUNK_SIZE.\n"
         << "  --gpu N       Override GPU_INDEX.\n"
-        << "  --method M    Override RECON_METHOD: realtime-fbp, offline-fbp, offline-gridrec.\n"
+        << "  --method M    Override RECON_METHOD: realtime-fbp, offline-fbp.\n"
         << "  --tiff-threads N Override IO.TIFF_THREADS.\n";
 }
 
@@ -86,8 +88,9 @@ int main(int argc, char** argv)
 
     ct::AppConfig config;
     QString error;
-    appendHeadlessDebug(QStringLiteral("loading config %1").arg(QString::fromLocal8Bit(argv[1])));
-    if (!ct::AppConfig::tryLoadFromJsonFile(QString::fromLocal8Bit(argv[1]), &config, &error))
+    const auto configPath = app.arguments().at(1);
+    appendHeadlessDebug(QStringLiteral("loading config %1").arg(configPath));
+    if (!ct::AppConfig::tryLoadFromJsonFile(configPath, &config, &error))
     {
         std::cerr << "Failed to load config: " << error.toLocal8Bit().constData() << "\n";
         return 2;
@@ -158,8 +161,7 @@ int main(int argc, char** argv)
         .arg(config.geometry.totalAngles));
 
     std::shared_ptr<ct::ReconstructionRuntimeCache> runtimeCache;
-    if (config.io.reconMethod != ct::ReconMethod::OfflineFBP
-        && config.io.reconMethod != ct::ReconMethod::OfflineGridrec)
+    if (config.io.reconMethod != ct::ReconMethod::OfflineFBP)
     {
         runtimeCache = std::make_shared<ct::ReconstructionRuntimeCache>();
     }

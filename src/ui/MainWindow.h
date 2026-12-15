@@ -17,6 +17,9 @@
 #include <QThread>
 #include <QProcess>
 #include <array>
+#include <thread>
+#include <atomic>
+#include "core/stitch/ProjectionPreview.h"
 
 #include <opencv2/core.hpp>
 
@@ -47,7 +50,11 @@ class MainWindow : public QMainWindow
 public:
     explicit MainWindow(QWidget* parent = nullptr);
     ~MainWindow() override;
-    void runMosaicQueueSmoke();
+    void runProjectionPreviewSmoke();
+    void runMosaicAcquisitionSmoke();
+    void runMosaicStitchSmoke();
+    void runLegacyInputValidation();
+    void runManualOutputSmoke();
 
 private:
     enum class CtFrameKind
@@ -90,18 +97,21 @@ private:
     void startReconstruction();
     void startCtAcquisition();
     QWidget* createMosaicPage();
+    void previewMosaicPlan();
     MosaicConfig mosaicConfigFromUi() const;
     void applyMosaicConfig(const MosaicConfig&);
     void updateMosaicPlan();
     void startMosaicAcquisition();
-    void advanceMosaicPositioning();
-    void finishMosaicTile(bool ok, const QString& message);
+    void startMosaicFormalAcquisition();
+    void startMosaicPreview();
+    void advanceMosaicFormalPositioning();
+    void finishMosaicFormalTile(bool ok, const QString& message);
+    void advanceMosaicPreview();
+    void captureMosaicPreviewFrame(const QString& path);
+    void finishMosaicPreviewCapture(bool ok, const QString& message);
+    bool writeMosaicPreviewManifest(bool completed, const QString& error = {});
     void abortMosaic(const QString& message);
     void setMosaicLocked(bool locked);
-    void writeMosaicManifest(bool completed, const QString& error = {});
-    void launchMosaicStitch(bool synthetic);
-    void queueMosaicReconstruction();
-    void maybeStartMosaicFusion();
 
     void stopCtAcquisition();
     void maybeStartCtSmokeAutostart();
@@ -113,6 +123,7 @@ private:
     void startCtFlyInitialMove();
     void advanceCtFlyAcquisition();
     void startCtFlyScanMove();
+    bool validateCtFlyEndpoints();
     void startCtFlyScanMotorSweep();
     void startCtTimeSeriesCapture();
     void startCtMotorSpeedTableSetup();
@@ -128,7 +139,7 @@ private:
     void handleContinuousFrameBatch(const QVector<ContinuousFrameMetadata>& frames, bool ok, const QString& message);
     void finishCtAcquisition(bool ok, const QString& message);
     void writeCtManifest(bool completed, const QString& errorMessage);
-    void enqueueCtReconJob();
+    bool enqueueCtReconJob();
     void enqueueCurrentReconJob();
     void scheduleReconQueueRefresh();
     void refreshReconQueue();
@@ -176,42 +187,83 @@ private:
     double estimateAxisMoveSeconds(const QString& axisName, double distanceUnits) const;
     double estimateCtAcquisitionSeconds(int totalFrames) const;
 
-    QDoubleSpinBox* mosaicPixel_ = nullptr;
-    QDoubleSpinBox* mosaicX0_ = nullptr;
-    QDoubleSpinBox* mosaicX90_ = nullptr;
-    QDoubleSpinBox* mosaicZ_ = nullptr;
-    QDoubleSpinBox* mosaicOverlap_ = nullptr;
-    QDoubleSpinBox* mosaicDiameter_ = nullptr;
-    QDoubleSpinBox* mosaicAngle_ = nullptr;
-    QComboBox* mosaicX90Sign_ = nullptr;
-    QComboBox* mosaicZSign_ = nullptr;
-    QCheckBox* mosaicCalibrated_ = nullptr;
-    QSpinBox* mosaicSettle_ = nullptr;
-    QDoubleSpinBox* mosaicFlatMove_ = nullptr;
-    QSpinBox* mosaicFlatCount_ = nullptr;
-    QLabel* mosaicPlanLabel_ = nullptr;
-    QPushButton* mosaicTestButton_ = nullptr;
-    QPushButton* mosaicStitchButton_ = nullptr;
-    QLineEdit* mosaicManifestEdit_ = nullptr;
-    QLineEdit* mosaicOutputName_ = nullptr;
-    QLineEdit* mosaicTileReconName_ = nullptr;
-    QLineEdit* mosaicRegistration_ = nullptr;
-    QString mosaicAutoFusionManifest_;
-    QString mosaicAutoFusionOutput_;
-    QString mosaicAutoFusionTileRecon_;
-    QString mosaicAutoFusionRegistration_;
-    MosaicPlan mosaicPlan_;
-    QJsonObject mosaicRecord_;
-    QVector<QJsonObject> mosaicTileRecords_;
+    QTabWidget* reconstructionTabs_ = nullptr;
+    QWidget* mosaicReconstructionPage_ = nullptr;
+    QWidget* createMosaicReconstructionPage();
+    void startMosaicReconstruction();
+    void stopMosaicReconstruction();
+    void finishMosaicReconstruction(bool ok, const QString& message, const QString& output);
+    void requestProjectionStitch(const QString& path, bool save);
+    void startPendingProjectionStitch();
+    void returnMosaicPreviewToStart();
+    void moveMosaicPreviewAxis(const QString& axis, double target, const QString& label);
+    std::array<ProjectionMap, 2> projectionMaps_;
+    std::thread projectionStitchThread_;
+    std::atomic_bool projectionStitchCancel_{false};
+    bool projectionStitchBusy_ = false;
+    bool projectionStitchPending_ = false;
+    bool projectionStitchSave_ = false;
+    QString projectionStitchPath_;
+    int projectionStitchGeneration_ = 0;
+    QLineEdit* mosaicReconManifestEdit_ = nullptr;
+    QDoubleSpinBox* mosaicReconRadius_ = nullptr;
+    QLabel* mosaicReconStatus_ = nullptr;
+    QPushButton* mosaicReconStartButton_ = nullptr;
+    QPushButton* mosaicReconStopButton_ = nullptr;
+    std::thread mosaicReconThread_;
+    std::atomic_bool mosaicReconCancel_{false};
+    bool mosaicReconBusy_ = false;
+    int mosaicPreviewReturnStage_ = -1;
+    int mosaicPreviewInitStage_ = 0;
+    QDoubleSpinBox* mosaicPreviewX0Start_ = nullptr;
+    QDoubleSpinBox* mosaicPixelSpin_ = nullptr;
+    QDoubleSpinBox* mosaicPreviewX0Step_ = nullptr;
+    QSpinBox* mosaicPreviewX0Count_ = nullptr;
+    QDoubleSpinBox* mosaicPreviewX90Start_ = nullptr;
+    QDoubleSpinBox* mosaicPreviewX90Step_ = nullptr;
+    QSpinBox* mosaicPreviewX90Count_ = nullptr;
+    QDoubleSpinBox* mosaicPreviewZStart_ = nullptr;
+    QDoubleSpinBox* mosaicPreviewZStep_ = nullptr;
+    QSpinBox* mosaicPreviewZCount_ = nullptr;
+    QLabel* mosaicPreviewPlanLabel_ = nullptr;
+    QPushButton* mosaicPreviewStartButton_ = nullptr;
+    QPushButton* mosaicFormalStartButton_ = nullptr;
+    QSpinBox* mosaicFormalProjectionCount_ = nullptr;
+    QDoubleSpinBox* mosaicFormalFlatMove_ = nullptr;
+    QSpinBox* mosaicFormalFlatCount_ = nullptr;
+    QComboBox* mosaicFormalScanMode_ = nullptr;
+    QSpinBox* mosaicFormalFlatGap_ = nullptr;
+    QSpinBox* mosaicFormalFlyFlatCount_ = nullptr;
     QString mosaicRoot_;
     QString mosaicPendingAxis_;
     QString mosaicPendingLabel_;
-    std::array<double, 3> mosaicOrigin_{};
-    double mosaicOriginY_ = 0;
-    int mosaicIndex_ = 0;
     int mosaicPositionStage_ = 0;
     int mosaicGeneration_ = 0;
     bool mosaicRunning_ = false;
+    bool mosaicPreviewMode_ = false;
+    bool mosaicFormalMode_ = false;
+    bool mosaicFormalTileReverse_ = false;
+    int mosaicFormalIndex_ = 0;
+    int mosaicFormalXIndex_ = 0;
+    int mosaicFormalX90Index_ = 0;
+    int mosaicFormalZIndex_ = 0;
+    int mosaicFormalTotalTiles_ = 0;
+    QJsonObject mosaicFormalRecord_;
+    QVector<QJsonObject> mosaicFormalTiles_;
+    bool mosaicPreviewCapturePending_ = false;
+    int mosaicPreviewFlatStage_ = 0; // Y out, capture, waiting, Y back, ready
+    QString mosaicPreviewCapturePath_;
+    int mosaicPreviewIndex_ = 0;
+    int mosaicPreviewPhase_ = 0;
+    int mosaicPreviewXIndex_ = 0;
+    int mosaicPreviewZIndex_ = 0;
+    int mosaicPreviewImageWidth_ = 0;
+    int mosaicPreviewImageHeight_ = 0;
+    double mosaicPreviewOriginX0_ = 0;
+    double mosaicPreviewOriginX90_ = 0;
+    double mosaicPreviewOriginZ_ = 0;
+    QJsonObject mosaicPreviewRecord_;
+    QVector<QJsonObject> mosaicPreviewTiles_;
     bool mosaicLaunchingTile_ = false;
     bool mosaicMoveAccepted_ = false;
     bool mosaicMoveActiveSeen_ = false;
@@ -219,7 +271,6 @@ private:
     bool mosaicVerifyingPosition_ = false;
     bool mosaicRestoreLive_ = false;
     AppConfig mosaicSnapshot_;
-    QProcess* mosaicProcess_ = nullptr;
     ReconstructionController controller_;
     QThread cameraThread_;
     PvcamCameraWorker* cameraWorker_ = nullptr;
@@ -268,6 +319,7 @@ private:
     CtFrameKind ctPendingFrameKind_ = CtFrameKind::Tomo;
     int ctPendingFrameBatchRemaining_ = 0;
     bool ctProjectionNeedsMove_ = false;
+    bool ctReverseFirstProjectionPending_ = false;
     bool ctCorReferencePending_ = false;
     bool ctCorReferenceCaptured_ = false;
     bool ctYIsOutForFlat_ = false;

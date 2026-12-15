@@ -11,6 +11,7 @@
 #include <opencv2/core.hpp>
 
 #include <memory>
+#include <algorithm>
 
 namespace ct
 {
@@ -31,6 +32,8 @@ struct CtAcquisitionSettings
     CtAcquisitionMode mode = CtAcquisitionMode::StepAndShoot;
     QString savePath;
     double beginningAngleDeg = 0.0;
+    double logicalBeginningAngleDeg = 0.0;
+    bool reverseAngle = false;
     int projectionCount = 1080;
     int flatGap = 0;
     double flatMoveDistanceUm = 0.0;
@@ -59,6 +62,31 @@ struct CtAcquisitionSettings
     int rAxis = 17;
     int yAxis = 3;
 };
+
+// acquiredCount is the number already saved; reverse files retain ascending-angle numbering.
+inline double ctStepProjectionAngle(double logicalBegin, int count, int acquiredCount, bool reverse)
+{
+    const int n = std::max(1, count);
+    const int index = reverse ? std::max(0, n - 1 - acquiredCount) : acquiredCount;
+    return logicalBegin + index * (180.0 / n);
+}
+
+inline double ctFlyLeadStart(const CtAcquisitionSettings& s)
+{
+    return s.beginningAngleDeg - (s.reverseAngle ? -1.0 : 1.0) * s.flyLeadAngleDeg;
+}
+inline double ctFlySweepEnd(const CtAcquisitionSettings& s)
+{
+    return s.beginningAngleDeg + (s.reverseAngle ? -1.0 : 1.0) * (180.0 + s.flyLeadAngleDeg);
+}
+
+// Stream index includes the 180-degree reference. File index is always ascending angle.
+struct CtFlyFrameAddress { bool reference; int fileIndex; };
+inline CtFlyFrameAddress ctFlyFrameAddress(int streamIndex, int count, bool reverse, bool autoCor)
+{
+    const bool reference = autoCor && streamIndex == (reverse ? 0 : count);
+    return {reference, reference ? -1 : (reverse ? count - streamIndex + (autoCor ? 1 : 0) : streamIndex + 1)};
+}
 
 struct CtFrameSaveItem
 {
@@ -89,6 +117,17 @@ inline QJsonObject flatGroupToJson(const CtFlatGroup& group)
     obj["FLAT_COUNT"] = group.flatCount;
     obj["Y_MOVE_UM"] = group.yMoveUm;
     return obj;
+}
+
+inline QVector<CtFlatGroup> ctLogicalFlatGroups(QVector<CtFlatGroup> groups, int count, bool reverse)
+{
+    if (reverse) {
+        for (auto& group : groups) group.afterProjectionCount = count - group.afterProjectionCount;
+        std::sort(groups.begin(), groups.end(), [](const auto& a, const auto& b) {
+            return a.afterProjectionCount < b.afterProjectionCount;
+        });
+    }
+    return groups;
 }
 
 inline QJsonArray flatGroupsToJson(const QVector<CtFlatGroup>& groups)

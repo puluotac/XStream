@@ -5,6 +5,7 @@
 #include <QMap>
 #include <QString>
 #include <QVector>
+#include <optional>
 
 namespace ct
 {
@@ -41,8 +42,7 @@ enum class SaveDepth
 enum class ReconMethod
 {
     RealTimeFBP,
-    OfflineFBP,
-    OfflineGridrec
+    OfflineFBP
 };
 
 struct GeometryConfig
@@ -87,7 +87,12 @@ struct PreprocessConfig
 {
     PreprocessMethod method = PreprocessMethod::Log;
     float airValue = 1.0f;
+    // Keep the measured detector data unchanged at its edges.  The validated
+    // reconstruction baseline uses detector-domain extension only.
     int taperWidth = 0;
+    // Symmetric detector-domain extension applied after flat/log preprocessing
+    // and before FFT/FBP. The reconstructed output remains volW x volW.
+    int edgeExtendPx = 256;
     FilterType filterType = FilterType::SheppLogan;
     int flatGap = 0;
     int flatNum = 1;
@@ -135,6 +140,19 @@ struct CtAcquisitionUiConfig
     double flyLeadAngleDeg = 2.0;
     int rawFrameStride = 1;
     int tiffThreads = 16;
+    double mosaicX0StartUm = 0.0;
+    double mosaicX0StepUm = 1000.0;
+    int mosaicX0Count = 1;
+    double mosaicX90StartUm = 0.0;
+    double mosaicX90StepUm = 1000.0;
+    int mosaicX90Count = 1;
+    double mosaicZStartUm = 0.0;
+    double mosaicZStepUm = 1000.0;
+    int mosaicZCount = 1;
+    int mosaicFormalProjectionCount = 1080;
+    int mosaicFormalScanMode = 0;
+    int mosaicStepFlatGap = 0;
+    int mosaicFlyFlatCount = 10;
 };
 
 struct KohzuUiConfig
@@ -192,7 +210,8 @@ struct AppConfig
 
     static AppConfig defaults();
     static AppConfig fromJsonObject(const QJsonObject& object);
-    static bool tryLoadFromJsonFile(const QString& filePath, AppConfig* outConfig, QString* errorMessage = nullptr);
+    static bool tryLoadFromJsonFile(const QString& filePath, AppConfig* outConfig, QString* errorMessage = nullptr,
+                                    bool restoreUiSession = false);
     static AppConfig loadFromJsonFile(const QString& filePath);
     QJsonObject toJsonObject() const;
     bool saveToJsonFile(const QString& filePath) const;
@@ -209,5 +228,7 @@ PreprocessMethod preprocessMethodFromString(const QString& value);
 FilterType filterTypeFromString(const QString& value);
 SaveDepth saveDepthFromString(const QString& value);
 ReconMethod reconMethodFromString(const QString& value);
+std::optional<ReconMethod> parseReconMethod(const QString& value);
+bool hasSupportedReconMethod(const QJsonObject& request);
 
 } // namespace ct

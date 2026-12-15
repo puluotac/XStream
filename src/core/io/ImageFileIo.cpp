@@ -10,6 +10,7 @@
 #include <opencv2/imgproc.hpp>
 
 #include <limits>
+#include <cstring>
 #include <vector>
 
 namespace ct
@@ -37,6 +38,7 @@ constexpr quint16 kTiffPhotometricBlackIsZero = 1;
 constexpr quint16 kTiffOrientationTopLeft = 1;
 constexpr quint16 kTiffPlanarConfigurationContiguous = 1;
 constexpr quint16 kTiffSampleFormatUnsignedInteger = 1;
+constexpr quint16 kTiffSampleFormatIeeeFloat = 3;
 constexpr quint32 kTiffIfdOffset = 8;
 constexpr quint16 kTiffTagCount = 12;
 constexpr quint32 kTiffPixelOffset = kTiffIfdOffset + sizeof(quint16)
@@ -169,10 +171,149 @@ bool writeUncompressedGray16Tiff(const QString& filePath, const cv::Mat& image, 
     return true;
 }
 
+bool writeUncompressedGray32FloatTiff(const QString& filePath, const cv::Mat& image, QString* errorMessage)
+{
+    if (image.type() != CV_32FC1 || image.cols <= 0 || image.rows <= 0)
+        return false;
+    const quint64 rowBytes64 = static_cast<quint64>(image.cols) * sizeof(float);
+    const quint64 pixelBytes64 = rowBytes64 * static_cast<quint64>(image.rows);
+    if (pixelBytes64 > std::numeric_limits<quint32>::max()) {
+        if (errorMessage) *errorMessage = QStringLiteral("uncompressed float TIFF image exceeds the 4 GiB classic TIFF limit");
+        return false;
+    }
+    if (!ensureOutputDirectory(filePath, errorMessage)) return false;
+    QFile file(filePath);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        if (errorMessage) *errorMessage = QStringLiteral("failed to open output file: %1").arg(file.errorString());
+        return false;
+    }
+    QDataStream stream(&file); stream.setByteOrder(QDataStream::LittleEndian);
+    stream << static_cast<quint8>('I') << static_cast<quint8>('I') << static_cast<quint16>(42) << kTiffIfdOffset;
+    stream << kTiffTagCount;
+    const quint32 pixelBytes = static_cast<quint32>(pixelBytes64);
+    writeTiffTag(stream, kTiffTagImageWidth, kTiffTypeLong, 1, static_cast<quint32>(image.cols));
+    writeTiffTag(stream, kTiffTagImageLength, kTiffTypeLong, 1, static_cast<quint32>(image.rows));
+    writeTiffTag(stream, kTiffTagBitsPerSample, kTiffTypeShort, 1, 32);
+    writeTiffTag(stream, kTiffTagCompression, kTiffTypeShort, 1, kTiffCompressionNone);
+    writeTiffTag(stream, kTiffTagPhotometricInterpretation, kTiffTypeShort, 1, kTiffPhotometricBlackIsZero);
+    writeTiffTag(stream, kTiffTagStripOffsets, kTiffTypeLong, 1, kTiffPixelOffset);
+    writeTiffTag(stream, kTiffTagSamplesPerPixel, kTiffTypeShort, 1, 1);
+    writeTiffTag(stream, kTiffTagRowsPerStrip, kTiffTypeLong, 1, static_cast<quint32>(image.rows));
+    writeTiffTag(stream, kTiffTagStripByteCounts, kTiffTypeLong, 1, pixelBytes);
+    writeTiffTag(stream, kTiffTagPlanarConfiguration, kTiffTypeShort, 1, kTiffPlanarConfigurationContiguous);
+    writeTiffTag(stream, kTiffTagOrientation, kTiffTypeShort, 1, kTiffOrientationTopLeft);
+    writeTiffTag(stream, kTiffTagSampleFormat, kTiffTypeShort, 1, kTiffSampleFormatIeeeFloat);
+    stream << static_cast<quint32>(0);
+    if (stream.status() != QDataStream::Ok) {
+        if (errorMessage) *errorMessage = QStringLiteral("failed to write float TIFF header");
+        return false;
+    }
+    // Mosaic slices are normally continuous.  Write the complete payload in
+    // one call so a 3200-row slice does not turn into thousands of small I/O
+    // operations.  Keep the row path for non-contiguous views.
+    if (image.isContinuous()) {
+        const qint64 written = file.write(reinterpret_cast<const char*>(image.ptr<float>(0)),
+                                          static_cast<qint64>(pixelBytes64));
+        if (written != static_cast<qint64>(pixelBytes64)) {
+            if (errorMessage) *errorMessage = QStringLiteral("short write: %1 / %2 bytes")
+                .arg(written).arg(pixelBytes64);
+            return false;
+        }
+    } else {
+        for (int y = 0; y < image.rows; ++y) {
+            const qint64 written = file.write(reinterpret_cast<const char*>(image.ptr<float>(y)),
+                                              static_cast<qint64>(rowBytes64));
+            if (written != static_cast<qint64>(rowBytes64)) {
+                if (errorMessage) *errorMessage = QStringLiteral("short write: %1 / %2 bytes")
+                    .arg(written).arg(rowBytes64);
+                return false;
+            }
+        }
+    }
+    return file.flush();
+}
+
+// Fast path for the uncompressed classic TIFF emitted by this application.
+// OpenCV's generic TIFF decoder first materializes the complete encoded file;
+// mapping the single strip avoids that temporary buffer on every Mosaic slice.
+cv::Mat readNativeFloatTiff(const QString& filePath)
+{
+    QFile file(filePath);
+    if (!file.open(QIODevice::ReadOnly) || file.size() < 16)
+        return {};
+    const uchar *data = file.map(0, file.size());
+    if (!data || data[0] != 'I' || data[1] != 'I' || data[2] != 42 || data[3] != 0) {
+        if (data) file.unmap(const_cast<uchar *>(data));
+        return {};
+    }
+    auto u16 = [&](quint64 p) -> quint16 {
+        return p + 2 <= static_cast<quint64>(file.size())
+            ? quint16(data[p]) | (quint16(data[p + 1]) << 8) : 0;
+    };
+    auto u32 = [&](quint64 p) -> quint32 {
+        return p + 4 <= static_cast<quint64>(file.size())
+            ? quint32(data[p]) | (quint32(data[p + 1]) << 8) | (quint32(data[p + 2]) << 16) |
+                (quint32(data[p + 3]) << 24) : 0;
+    };
+    const quint32 ifd = u32(4);
+    if (ifd < 8 || ifd + 2 > static_cast<quint64>(file.size())) {
+        file.unmap(const_cast<uchar *>(data));
+        return {};
+    }
+    const quint16 count = u16(ifd);
+    if (ifd + 2 + static_cast<quint64>(count) * 12 + 4 > static_cast<quint64>(file.size())) {
+        file.unmap(const_cast<uchar *>(data));
+        return {};
+    }
+    quint32 width = 0, height = 0, bits = 0, compression = 0, samples = 0, strip = 0, bytes = 0,
+            sampleFormat = 0, rowsPerStrip = 0;
+    auto value = [&](quint64 p, quint16 type, quint32 n) -> quint32 {
+        if (n != 1) return 0;
+        if (type == kTiffTypeShort) return u16(p);
+        if (type == kTiffTypeLong) return u32(p);
+        return 0;
+    };
+    for (quint16 i = 0; i < count; ++i) {
+        const quint64 p = ifd + 2 + static_cast<quint64>(i) * 12;
+        const quint16 tag = u16(p), type = u16(p + 2);
+        const quint32 n = u32(p + 4);
+        const quint32 raw = value(p + 8, type, n);
+        switch (tag) {
+        case kTiffTagImageWidth: width = raw; break;
+        case kTiffTagImageLength: height = raw; break;
+        case kTiffTagBitsPerSample: bits = raw; break;
+        case kTiffTagCompression: compression = raw; break;
+        case kTiffTagSamplesPerPixel: samples = raw; break;
+        case kTiffTagStripOffsets: strip = raw; break;
+        case kTiffTagRowsPerStrip: rowsPerStrip = raw; break;
+        case kTiffTagStripByteCounts: bytes = raw; break;
+        case kTiffTagSampleFormat: sampleFormat = raw; break;
+        default: break;
+        }
+    }
+    const quint64 expected = quint64(width) * height * sizeof(float);
+    if (width == 0 || height == 0 || bits != 32 || compression != kTiffCompressionNone ||
+        (samples != 0 && samples != 1) || sampleFormat != kTiffSampleFormatIeeeFloat ||
+        rowsPerStrip != height || strip >= static_cast<quint32>(file.size()) || bytes != expected ||
+        quint64(strip) + bytes > static_cast<quint64>(file.size())) {
+        file.unmap(const_cast<uchar *>(data));
+        return {};
+    }
+    cv::Mat image(static_cast<int>(height), static_cast<int>(width), CV_32FC1);
+    std::memcpy(image.data, data + strip, static_cast<size_t>(bytes));
+    file.unmap(const_cast<uchar *>(data));
+    return image;
+}
+
 } // namespace
 
 cv::Mat readImageFile(const QString& filePath)
 {
+    if (isTiffPath(filePath)) {
+        cv::Mat native = readNativeFloatTiff(filePath);
+        if (!native.empty())
+            return native;
+    }
     QFile file(filePath);
     if (!file.open(QIODevice::ReadOnly))
     {
@@ -208,6 +349,10 @@ bool writeImageFile(const QString& filePath, const cv::Mat& image, QString* erro
     if (isTiffPath(filePath) && image.type() == CV_16UC1)
     {
         return writeUncompressedGray16Tiff(filePath, image, errorMessage);
+    }
+    if (isTiffPath(filePath) && image.type() == CV_32FC1)
+    {
+        return writeUncompressedGray32FloatTiff(filePath, image, errorMessage);
     }
 
     const QString suffix = QFileInfo(filePath).suffix().isEmpty()

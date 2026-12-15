@@ -1,5 +1,7 @@
+#include "core/io/ReconstructionRecord.h"
 #include "core/recon/OfflineTomoReconstruction.h"
 
+#include "core/common/SliceGeometry.h"
 #include "core/cor/CorEstimatorFft.h"
 #include "core/io/FileProjectionSource.h"
 #include "core/preprocess/ImageNormalizer.h"
@@ -279,10 +281,11 @@ void resolveOfflineGeometryFromConfigOrReferences(AppConfig& config,
     validateGeometryImageSize(ref180, QStringLiteral("180 deg reference"), config);
 }
 
-int paddedLengthForWidth(int width)
+int paddedLengthForWidth(int width, int edgeExtendPx = 0)
 {
     int padded = 1;
-    while (padded < width * 2)
+    const int detectorWidth = width + 2 * std::max(0, edgeExtendPx);
+    while (padded < detectorWidth * 2)
     {
         padded <<= 1;
     }
@@ -324,118 +327,13 @@ std::vector<float> makeFbpFilter(int paddedLength, FilterType type)
 std::vector<float> makeFbpGeometry(int angleCount, float angleOffsetDeg)
 {
     std::vector<float> geom(static_cast<size_t>(angleCount) * 2, 0.0f);
-    const double offset = angleOffsetDeg * kPi / 180.0;
     for (int i = 0; i < angleCount; ++i)
     {
-        const double angle = i * (kPi / angleCount) + offset;
-        geom[static_cast<size_t>(i) * 2] = static_cast<float>(std::sin(angle));
-        geom[static_cast<size_t>(i) * 2 + 1] = static_cast<float>(-std::cos(angle));
+        const auto [ux, uy] = sliceGeometry::detectorDirection(i, angleCount, angleOffsetDeg);
+        geom[static_cast<size_t>(i) * 2] = static_cast<float>(ux);
+        geom[static_cast<size_t>(i) * 2 + 1] = static_cast<float>(uy);
     }
     return geom;
-}
-
-std::vector<double> makeGridrecVectors(int angleCount, float corShift, float angleOffsetDeg)
-{
-    std::vector<double> vectors(static_cast<size_t>(angleCount) * 12, 0.0);
-    const double offset = angleOffsetDeg * kPi / 180.0;
-    for (int i = 0; i < angleCount; ++i)
-    {
-        const double angle = i * (kPi / angleCount) + offset;
-        const double rx = std::sin(angle);
-        const double ry = -std::cos(angle);
-        const double ux = std::cos(angle);
-        const double uy = std::sin(angle);
-        const size_t base = static_cast<size_t>(i) * 12;
-        vectors[base + 0] = rx;
-        vectors[base + 1] = ry;
-        vectors[base + 3] = corShift * ux;
-        vectors[base + 4] = corShift * uy;
-        vectors[base + 6] = ux;
-        vectors[base + 7] = uy;
-        vectors[base + 11] = 1.0;
-    }
-    return vectors;
-}
-
-float i0Approx(float x)
-{
-    const float t = x * x / 14.0625f;
-    return 1.0f + t * (3.5156229f + t * (3.0899424f + t * (1.2067492f
-        + t * (0.2659732f + t * (0.0360768f + t * 0.0045813f)))));
-}
-
-std::vector<float> makeGridrecDeapodMap(int gridSize)
-{
-    std::vector<float> window(static_cast<size_t>(gridSize), 0.0f);
-    const float beta = 6.0f;
-    const float radius = 2.0f;
-    for (int x = 0; x < gridSize; ++x)
-    {
-        const float centered = static_cast<float>(x - gridSize / 2);
-        if (std::abs(centered) < radius)
-        {
-            const float argSq = std::max(0.0f, 1.0f - (centered / radius) * (centered / radius));
-            window[static_cast<size_t>(x)] = i0Approx(beta * std::sqrt(argSq)) / i0Approx(beta);
-        }
-    }
-
-    std::vector<int> shiftedIndices;
-    std::vector<float> shiftedValues;
-    shiftedIndices.reserve(8);
-    shiftedValues.reserve(8);
-    for (int n = 0; n < gridSize; ++n)
-    {
-        const int srcIndex = (n + gridSize / 2) % gridSize;
-        const float value = window[static_cast<size_t>(srcIndex)];
-        if (value != 0.0f)
-        {
-            shiftedIndices.push_back(n);
-            shiftedValues.push_back(value);
-        }
-    }
-
-    std::vector<float> ifftProfile(static_cast<size_t>(gridSize), 0.0f);
-    for (int m = 0; m < gridSize; ++m)
-    {
-        double value = 0.0;
-        for (size_t i = 0; i < shiftedIndices.size(); ++i)
-        {
-            const double phase = 2.0 * kPi * static_cast<double>(m) * shiftedIndices[i]
-                / static_cast<double>(gridSize);
-            value += static_cast<double>(shiftedValues[i]) * std::cos(phase);
-        }
-        ifftProfile[static_cast<size_t>(m)] = static_cast<float>(value / gridSize);
-    }
-
-    std::vector<float> profile(static_cast<size_t>(gridSize), 0.0f);
-    float maxValue = -std::numeric_limits<float>::infinity();
-    for (int i = 0; i < gridSize; ++i)
-    {
-        const int srcIndex = (i + gridSize / 2) % gridSize;
-        const float value = ifftProfile[static_cast<size_t>(srcIndex)];
-        profile[static_cast<size_t>(i)] = value;
-        maxValue = std::max(maxValue, value);
-    }
-    if (maxValue <= 0.0f || !std::isfinite(maxValue))
-    {
-        throw std::runtime_error("Failed to build Gridrec deapodization profile.");
-    }
-    for (float& value : profile)
-    {
-        value /= maxValue;
-    }
-
-    std::vector<float> map(static_cast<size_t>(gridSize) * gridSize, 1.0f);
-    for (int y = 0; y < gridSize; ++y)
-    {
-        for (int x = 0; x < gridSize; ++x)
-        {
-            const float py = std::max(profile[static_cast<size_t>(y)], 1e-6f);
-            const float px = std::max(profile[static_cast<size_t>(x)], 1e-6f);
-            map[static_cast<size_t>(y) * gridSize + x] = std::max(py * px, 1e-6f);
-        }
-    }
-    return map;
 }
 
 void ensureCuda(cudaError_t status, const char* message)
@@ -770,7 +668,7 @@ public:
         {
             config_.io.saveFormat = QStringLiteral("tiff");
         }
-        config_.saveToJsonFile(saveDir.filePath(QStringLiteral("recon_params.json")));
+        recordActualReconstructionParameters(config_);
         for (int i = 0; i < threadCount_; ++i)
         {
             workers_.emplace_back([this]() { runWorker(); });
@@ -1710,9 +1608,11 @@ qint64 runOfflineFbp(const AppConfig& config, ProjectionStore& projectionStore,
     const int height = config.geometry.volH;
     const int width = config.geometry.volW;
     const int zChunk = std::min(config.compute.zChunkSize, height);
-    const int paddedLength = paddedLengthForWidth(width);
+    const int edgeExtendPx = std::clamp(config.preprocess.edgeExtendPx, 0, width / 2);
+    const int paddedLength = paddedLengthForWidth(width, edgeExtendPx);
     const int freqWidth = paddedLength / 2 + 1;
 
+    DeviceFloatBuffer deviceRawSino;
     DeviceFloatBuffer deviceSino;
     DeviceFloatBuffer devicePadded;
     DeviceComplexBuffer deviceSpectrum;
@@ -1724,12 +1624,14 @@ qint64 runOfflineFbp(const AppConfig& config, ProjectionStore& projectionStore,
     CufftHandle r2cPlan;
     CufftHandle c2rPlan;
 
-    const size_t maxSino = static_cast<size_t>(zChunk) * angleCount * width;
+    const int detectorWidth = width + 2 * edgeExtendPx;
+    const size_t maxRawSino = static_cast<size_t>(zChunk) * angleCount * width;
+    const size_t maxSino = static_cast<size_t>(zChunk) * angleCount * detectorWidth;
     const size_t maxPadded = static_cast<size_t>(zChunk) * angleCount * paddedLength;
     const size_t maxSpectrum = static_cast<size_t>(zChunk) * angleCount * freqWidth;
     const size_t maxOut = static_cast<size_t>(zChunk) * width * width;
 
-    if (!deviceSino.allocate(maxSino) || !devicePadded.allocate(maxPadded)
+    if (!deviceRawSino.allocate(maxRawSino) || !deviceSino.allocate(maxSino) || !devicePadded.allocate(maxPadded)
         || !deviceSpectrum.allocate(maxSpectrum) || !deviceFilter.allocate(freqWidth)
         || !deviceOut.allocate(maxOut) || !deviceOut16.allocate(maxOut))
     {
@@ -1801,14 +1703,15 @@ qint64 runOfflineFbp(const AppConfig& config, ProjectionStore& projectionStore,
         CudaEvent evAfterConvert(true);
         CudaEvent evAfterDownload(true);
         ensureCuda(cudaEventRecord(evStart.get(), stream), "record offline FBP start event");
-        ensureCuda(cudaMemcpyAsync(deviceSino.ptr(), hostSino.data(),
+        ensureCuda(cudaMemcpyAsync(deviceRawSino.ptr(), hostSino.data(),
             hostSino.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "upload offline FBP sinogram");
         ensureCuda(cudaEventRecord(evAfterUpload.get(), stream), "record offline FBP upload event");
 
-        applyStripeRemovalFwIfEnabled(config, deviceSino.ptr(), currH, angleCount, width, stream, log);
+        applyStripeRemovalFwIfEnabled(config, deviceRawSino.ptr(), currH, angleCount, width, stream, log);
 
         const int transformCount = currH * angleCount;
-        if (!launchPrepareFbpInput(deviceSino.ptr(), devicePadded.ptr(), transformCount, width, paddedLength, stream))
+        if (!launchPrepareFbpInput(deviceRawSino.ptr(), devicePadded.ptr(), transformCount, width, paddedLength,
+                edgeExtendPx, stream))
         {
             throw std::runtime_error("Offline FBP prepare input failed.");
         }
@@ -1821,12 +1724,12 @@ qint64 runOfflineFbp(const AppConfig& config, ProjectionStore& projectionStore,
         ensureCufft(cufftExecC2R(c2rPlan.get(), deviceSpectrum.ptr(),
             reinterpret_cast<cufftReal*>(devicePadded.ptr())), "offline FBP C2R");
         if (!launchExtractFbpOutput(devicePadded.ptr(), deviceSino.ptr(),
-                transformCount, width, paddedLength, static_cast<float>(paddedLength), stream))
+                transformCount, detectorWidth, paddedLength, 0, static_cast<float>(paddedLength), stream))
         {
             throw std::runtime_error("Offline FBP extract output failed.");
         }
         ensureCuda(cudaEventRecord(evAfterFft.get(), stream), "record offline FBP FFT event");
-        launchOfflineFbpBackprojection(deviceSino.ptr(), deviceGeom, angleCount, width, currH,
+        launchOfflineFbpBackprojection(deviceSino.ptr(), deviceGeom, angleCount, detectorWidth, width, currH,
             config.geometry.corShift, deviceOut.ptr(), stream);
         ensureCuda(cudaGetLastError(), "offline FBP backprojection launch");
         ensureCuda(cudaEventRecord(evAfterBp.get(), stream), "record offline FBP backprojection event");
@@ -1943,272 +1846,6 @@ qint64 runOfflineFbp(const AppConfig& config, ProjectionStore& projectionStore,
     return reconstructionMs;
 }
 
-qint64 runOfflineGridrec(const AppConfig& config, ProjectionStore& projectionStore,
-    std::atomic_bool& stopRequested,
-    const OfflineTomoReconstruction::LogCallback& log,
-    const OfflineTomoReconstruction::ProgressCallback& progress,
-    const OfflineTomoReconstruction::DirectPreviewCallback& directPreview)
-{
-    QElapsedTimer reconstructionWallTimer;
-    reconstructionWallTimer.start();
-    const int angleCount = config.geometry.totalAngles;
-    const int height = config.geometry.volH;
-    const int width = config.geometry.volW;
-    const int zChunk = std::min(config.compute.zChunkSize, height);
-    const int paddedLength = paddedLengthForWidth(width);
-    const int freqWidth = paddedLength / 2 + 1;
-    const int gridSize = width;
-    const int cropStart = 0;
-
-    DeviceFloatBuffer deviceSino;
-    DeviceFloatBuffer devicePadded;
-    DeviceComplexBuffer deviceSpectrum;
-    DeviceFloatBuffer deviceFilter;
-    DeviceComplexBuffer deviceGrid;
-    DeviceComplexBuffer deviceWork;
-    DeviceFloatBuffer deviceOut;
-    DeviceUint16Buffer deviceOut16;
-    DeviceFloatBuffer deviceDeapod;
-    double* deviceVectors = nullptr;
-    cudaStream_t stream = nullptr;
-    CufftHandle r2cPlan;
-    CufftHandle ifftPlan;
-
-    const size_t maxSino = static_cast<size_t>(zChunk) * angleCount * width;
-    const size_t maxPadded = static_cast<size_t>(zChunk) * angleCount * paddedLength;
-    const size_t maxSpectrum = static_cast<size_t>(zChunk) * angleCount * freqWidth;
-    const size_t gridElements = static_cast<size_t>(zChunk) * gridSize * gridSize;
-    const size_t maxOut = static_cast<size_t>(zChunk) * width * width;
-
-    if (!deviceSino.allocate(maxSino) || !devicePadded.allocate(maxPadded)
-        || !deviceSpectrum.allocate(maxSpectrum) || !deviceFilter.allocate(freqWidth)
-        || !deviceGrid.allocate(gridElements) || !deviceWork.allocate(gridElements)
-        || !deviceOut.allocate(maxOut) || !deviceOut16.allocate(maxOut)
-        || !deviceDeapod.allocate(static_cast<size_t>(gridSize) * gridSize))
-    {
-        throw std::runtime_error("Failed to allocate offline Gridrec GPU buffers.");
-    }
-
-    const auto filter = makeFbpFilter(paddedLength, config.preprocess.filterType);
-    ensureCuda(cudaMemcpy(deviceFilter.ptr(), filter.data(), filter.size() * sizeof(float), cudaMemcpyHostToDevice),
-        "upload offline Gridrec filter");
-    const auto deapod = makeGridrecDeapodMap(gridSize);
-    ensureCuda(cudaMemcpy(deviceDeapod.ptr(), deapod.data(), deapod.size() * sizeof(float), cudaMemcpyHostToDevice),
-        "upload offline Gridrec deapodization map");
-    const auto vectors = makeGridrecVectors(angleCount, config.geometry.corShift, config.geometry.angleOffsetDeg);
-    ensureCuda(cudaMalloc(&deviceVectors, vectors.size() * sizeof(double)), "allocate offline Gridrec vectors");
-    ensureCuda(cudaMemcpy(deviceVectors, vectors.data(), vectors.size() * sizeof(double), cudaMemcpyHostToDevice),
-        "upload offline Gridrec vectors");
-    ensureCuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "create offline Gridrec stream");
-
-    int rfftN[1] = { paddedLength };
-    int rfftInembed[1] = { paddedLength };
-    int rfftOnembed[1] = { freqWidth };
-    const int maxTransformCount = zChunk * angleCount;
-    ensureCufft(cufftPlanMany(r2cPlan.out(), 1, rfftN,
-        rfftInembed, 1, paddedLength,
-        rfftOnembed, 1, freqWidth,
-        CUFFT_R2C, maxTransformCount), "offline Gridrec R2C plan");
-    cufftSetStream(r2cPlan.get(), stream);
-
-    int ifftN[2] = { gridSize, gridSize };
-    int ifftEmbed[2] = { gridSize, gridSize };
-    ensureCufft(cufftPlanMany(ifftPlan.out(), 2, ifftN,
-        ifftEmbed, 1, gridSize * gridSize,
-        ifftEmbed, 1, gridSize * gridSize,
-        CUFFT_C2C, zChunk), "offline Gridrec IFFT plan");
-    cufftSetStream(ifftPlan.get(), stream);
-
-    std::vector<float> hostSino;
-    std::vector<float> hostOut(maxOut);
-    std::vector<uint16_t> hostOut16(maxOut);
-    qint64 fillMs = 0;
-    float uploadMs = 0.0f;
-    float fftMs = 0.0f;
-    float accumulateMs = 0.0f;
-    float finalizeMs = 0.0f;
-    float downloadMs = 0.0f;
-    qint64 enqueueMs = 0;
-    const int totalChunks = (height + zChunk - 1) / zChunk;
-    const std::vector<int> chunkStarts = makeCenterFirstChunkStarts(height, zChunk);
-    std::unique_ptr<IChunkResultWriter> writer;
-    OfflineSaveWindow saveWindow;
-    int processedChunks = 0;
-    for (int zStart : chunkStarts)
-    {
-        if (stopRequested.load())
-        {
-            break;
-        }
-        const int currH = std::min(zChunk, height - zStart);
-        if (processedChunks == 0 || processedChunks == totalChunks - 1 || ((processedChunks + 1) % 10) == 0)
-        {
-            log(QStringLiteral("Offline Gridrec chunk %1/%2: z=%3 h=%4%5.")
-                .arg(processedChunks + 1).arg(totalChunks).arg(zStart).arg(currH)
-                .arg(processedChunks == 0 ? QStringLiteral(" (center calibration)") : QString()));
-        }
-        QElapsedTimer cpuTimer;
-        cpuTimer.start();
-        fillSinogramChunk(projectionStore, zStart, currH, hostSino);
-        fillMs += cpuTimer.elapsed();
-        CudaEvent evStart(true);
-        CudaEvent evAfterUpload(true);
-        CudaEvent evAfterFft(true);
-        CudaEvent evAfterAccumulate(true);
-        CudaEvent evAfterFinalize(true);
-        CudaEvent evAfterConvert(true);
-        CudaEvent evAfterDownload(true);
-        ensureCuda(cudaEventRecord(evStart.get(), stream), "record offline Gridrec start event");
-        ensureCuda(cudaMemcpyAsync(deviceSino.ptr(), hostSino.data(),
-            hostSino.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "upload offline Gridrec sinogram");
-        ensureCuda(cudaEventRecord(evAfterUpload.get(), stream), "record offline Gridrec upload event");
-
-        applyStripeRemovalFwIfEnabled(config, deviceSino.ptr(), currH, angleCount, width, stream, log);
-
-        const int transformCount = currH * angleCount;
-        if (!launchPrepareFbpInput(deviceSino.ptr(), devicePadded.ptr(), transformCount, width, paddedLength, stream))
-        {
-            throw std::runtime_error("Offline Gridrec prepare FFT input failed.");
-        }
-        ensureCufft(cufftExecR2C(r2cPlan.get(),
-            reinterpret_cast<cufftReal*>(devicePadded.ptr()), deviceSpectrum.ptr()), "offline Gridrec R2C");
-        if (!launchMultiplyFbpSpectrum(deviceSpectrum.ptr(), deviceFilter.ptr(), transformCount, freqWidth, stream))
-        {
-            throw std::runtime_error("Offline Gridrec filter multiply failed.");
-        }
-        ensureCuda(cudaEventRecord(evAfterFft.get(), stream), "record offline Gridrec FFT event");
-
-        ensureCuda(cudaMemsetAsync(deviceGrid.ptr(), 0, gridElements * sizeof(cufftComplex), stream),
-            "clear offline Gridrec accumulator");
-        launchGridrecAccumulate(deviceSpectrum.ptr(), deviceVectors, angleCount, currH, freqWidth,
-            gridSize, paddedLength, deviceGrid.ptr(), stream);
-        ensureCuda(cudaGetLastError(), "offline Gridrec accumulate launch");
-        ensureCuda(cudaEventRecord(evAfterAccumulate.get(), stream), "record offline Gridrec accumulate event");
-        launchGridrecIfftshiftCopy(deviceGrid.ptr(), currH, gridSize, gridSize, deviceWork.ptr(), stream);
-        ensureCuda(cudaGetLastError(), "offline Gridrec ifftshift launch");
-        ensureCufft(cufftExecC2C(ifftPlan.get(), deviceWork.ptr(), deviceWork.ptr(), CUFFT_INVERSE),
-            "offline Gridrec IFFT");
-        launchGridrecFinalizeCrop(deviceWork.ptr(), deviceDeapod.ptr(), currH, gridSize, gridSize,
-            width, width, cropStart, static_cast<float>(gridSize) * 4.0f, deviceOut.ptr(), stream);
-        ensureCuda(cudaGetLastError(), "offline Gridrec finalize launch");
-        ensureCuda(cudaEventRecord(evAfterFinalize.get(), stream), "record offline Gridrec finalize event");
-
-        const size_t chunkVoxels = static_cast<size_t>(currH) * width * width;
-        const bool needsCalibration = (writer == nullptr);
-        if (needsCalibration)
-        {
-            ensureCuda(cudaMemcpyAsync(hostOut.data(), deviceOut.ptr(),
-                chunkVoxels * sizeof(float), cudaMemcpyDeviceToHost, stream),
-                "download offline Gridrec calibration chunk");
-            ensureCuda(cudaStreamSynchronize(stream), "offline Gridrec calibration sync");
-
-            const std::vector<float> calibration(hostOut.begin(), hostOut.begin() + static_cast<std::ptrdiff_t>(chunkVoxels));
-            saveWindow = makeOfflineSaveWindowFromCalibration(calibration);
-            log(QStringLiteral("Offline Gridrec fixed uint16 save window: center chunk p%1-p%2 + %3% high margin, vmin=%4, vmax=%5.")
-                .arg(kAutoSaveWindowLowPercentile, 0, 'f', 2)
-                .arg(kAutoSaveWindowHighPercentile, 0, 'f', 2)
-                .arg(kAutoSaveWindowHighMarginFraction * 100.0, 0, 'f', 1)
-                .arg(saveWindow.vmin, 0, 'g', 8)
-                .arg(saveWindow.vmax, 0, 'g', 8));
-            writer = makeChunkWriter(config, saveWindow, log);
-        }
-
-        launchConvertFloatVolumeToUint16(deviceOut.ptr(), deviceOut16.ptr(), chunkVoxels,
-            saveWindow.vmin, saveWindow.vmax, stream);
-        ensureCuda(cudaGetLastError(), "offline Gridrec float-to-uint16 launch");
-        ensureCuda(cudaEventRecord(evAfterConvert.get(), stream), "record offline Gridrec uint16 conversion event");
-        ensureCuda(cudaMemcpyAsync(hostOut16.data(), deviceOut16.ptr(),
-            chunkVoxels * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream),
-            "download offline Gridrec uint16 chunk");
-        if (config.io.saveDepth == SaveDepth::Bit32 && !needsCalibration)
-        {
-            ensureCuda(cudaMemcpyAsync(hostOut.data(), deviceOut.ptr(), chunkVoxels * sizeof(float),
-                cudaMemcpyDeviceToHost, stream), "download unwindowed mosaic float chunk");
-        }
-        ensureCuda(cudaEventRecord(evAfterDownload.get(), stream), "record offline Gridrec download event");
-        ensureCuda(cudaStreamSynchronize(stream), "offline Gridrec chunk sync");
-        float segmentMs = 0.0f;
-        ensureCuda(cudaEventElapsedTime(&segmentMs, evStart.get(), evAfterUpload.get()),
-            "measure offline Gridrec upload");
-        uploadMs += segmentMs;
-        ensureCuda(cudaEventElapsedTime(&segmentMs, evAfterUpload.get(), evAfterFft.get()),
-            "measure offline Gridrec FFT");
-        fftMs += segmentMs;
-        ensureCuda(cudaEventElapsedTime(&segmentMs, evAfterFft.get(), evAfterAccumulate.get()),
-            "measure offline Gridrec accumulate");
-        accumulateMs += segmentMs;
-        ensureCuda(cudaEventElapsedTime(&segmentMs, evAfterAccumulate.get(), evAfterFinalize.get()),
-            "measure offline Gridrec finalize");
-        finalizeMs += segmentMs;
-        ensureCuda(cudaEventElapsedTime(&segmentMs, evAfterConvert.get(), evAfterDownload.get()),
-            "measure offline Gridrec download");
-        downloadMs += segmentMs;
-        cpuTimer.restart();
-
-        ChunkSaveItem item;
-        item.zStart = zStart;
-        item.zCount = currH;
-        item.width = width;
-        if (config.io.saveDepth == SaveDepth::Bit32)
-            item.floats.assign(hostOut.begin(), hostOut.begin() + static_cast<std::ptrdiff_t>(chunkVoxels));
-        else
-            item.data.assign(hostOut16.begin(), hostOut16.begin() + static_cast<std::ptrdiff_t>(chunkVoxels));
-        writer->enqueue(std::move(item));
-        enqueueMs += cpuTimer.elapsed();
-
-        if (directPreview)
-        {
-            if (needsCalibration || config.io.saveDepth == SaveDepth::Bit32)
-            {
-                directPreview(makePreviewSliceFromChunk(hostOut, currH, width), processedChunks == 0);
-            }
-            else
-            {
-                directPreview(makePreviewSliceFromChunk(hostOut16, currH, width, saveWindow), false);
-            }
-        }
-        ++processedChunks;
-        progress(processedChunks, totalChunks);
-    }
-
-    const qint64 reconstructionMs = reconstructionWallTimer.elapsed();
-    log(QStringLiteral("Offline Gridrec algorithm reconstruction complete in %1 s; waiting for save queue to finish.")
-        .arg(formatSeconds(reconstructionMs)));
-
-    if (writer)
-    {
-        writer->finish();
-        const ChunkSaveStats stats = writer->stats();
-        const double negativeRatio = stats.finiteSamples > 0
-            ? static_cast<double>(stats.negativeClamped) * 100.0 / static_cast<double>(stats.finiteSamples)
-            : 0.0;
-        const double saturatedRatio = stats.finiteSamples > 0
-            ? static_cast<double>(stats.saturated) * 100.0 / static_cast<double>(stats.finiteSamples)
-            : 0.0;
-        log(QStringLiteral("Offline Gridrec save stats: TIFF Slices, vmin=%1, vmax=%2, saved=%3 slices, wrote=%4 GiB, throughput=%5 MiB/s, saturated=%6%, zero-or-below=%7%, save-worker=%8s.")
-            .arg(saveWindow.vmin, 0, 'g', 8)
-            .arg(saveWindow.vmax, 0, 'g', 8)
-            .arg(stats.savedSlices)
-            .arg(formatGiB(static_cast<size_t>(stats.bytesWritten)))
-            .arg(formatMiBPerSecond(stats.bytesWritten, stats.saveMs))
-            .arg(saturatedRatio, 0, 'f', 4)
-            .arg(negativeRatio, 0, 'f', 4)
-            .arg(formatSeconds(stats.saveMs)));
-    }
-
-    log(QStringLiteral("Offline Gridrec timing: fill=%1s upload=%2s fft/filter=%3s accumulate=%4s finalize=%5s download=%6s enqueue=%7s.")
-        .arg(formatSeconds(fillMs))
-        .arg(QString::number(uploadMs / 1000.0f, 'f', 3))
-        .arg(QString::number(fftMs / 1000.0f, 'f', 3))
-        .arg(QString::number(accumulateMs / 1000.0f, 'f', 3))
-        .arg(QString::number(finalizeMs / 1000.0f, 'f', 3))
-        .arg(QString::number(downloadMs / 1000.0f, 'f', 3))
-        .arg(formatSeconds(enqueueMs)));
-    cudaFree(deviceVectors);
-    cudaStreamDestroy(stream);
-    return reconstructionMs;
-}
-
 } // namespace
 
 OfflineTomoResult OfflineTomoReconstruction::run(const AppConfig& inputConfig,
@@ -2222,6 +1859,8 @@ OfflineTomoResult OfflineTomoReconstruction::run(const AppConfig& inputConfig,
 {
     appendReconDebug(QStringLiteral("OfflineTomoReconstruction run body enter before config copy"));
     (void)previewSuggested;
+    if (inputConfig.io.reconMethod != ReconMethod::OfflineFBP)
+        throw std::runtime_error("OfflineTomoReconstruction requires OfflineFBP.");
     AppConfig config = inputConfig;
     appendReconDebug(QStringLiteral("OfflineTomoReconstruction config copied"));
     appendReconDebug(QStringLiteral("OfflineTomoReconstruction run enter method=%1 stripe=%2 level=%3 watch=%4 save=%5")
@@ -2250,9 +1889,13 @@ OfflineTomoResult OfflineTomoReconstruction::run(const AppConfig& inputConfig,
 
     log(QStringLiteral("=== Starting %1 ===").arg(toString(config.io.reconMethod)));
     log(QStringLiteral("Offline TIFF writer threads requested: %1.").arg(config.io.tiffThreads));
+    log(QStringLiteral("Offline detector edge treatment: extend=%1 px each side, taper=%2 px; output remains %3x%3.")
+        .arg(std::clamp(config.preprocess.edgeExtendPx, 0, std::max(0, config.geometry.volW / 2)))
+        .arg(std::clamp(config.preprocess.taperWidth, 0, std::max(0, config.geometry.volW / 2)))
+        .arg(config.geometry.volW));
     if (config.stripe.enable)
     {
-        log(QStringLiteral("FW stripe removal enabled: sigma=%1, level=%2, wname=%3, z-chunk=%4. Runs on sinograms before Offline FBP/Gridrec filtering.")
+        log(QStringLiteral("FW stripe removal enabled: sigma=%1, level=%2, wname=%3, z-chunk=%4. Runs on sinograms before Offline FBP filtering.")
             .arg(config.stripe.sigma, 0, 'g', 6)
             .arg(config.stripe.level)
             .arg(config.stripe.waveletName.isEmpty() ? QStringLiteral("db5") : config.stripe.waveletName)
@@ -2331,6 +1974,7 @@ OfflineTomoResult OfflineTomoReconstruction::run(const AppConfig& inputConfig,
         log(QStringLiteral("Offline Auto COR Result: %1").arg(config.geometry.corShift, 0, 'f', 4));
     }
     geometryResolved(config.geometry.volW, config.geometry.volH);
+    recordActualReconstructionParameters(config);
 
     QElapsedTimer stageTimer;
     stageTimer.start();
@@ -2344,19 +1988,8 @@ OfflineTomoResult OfflineTomoReconstruction::run(const AppConfig& inputConfig,
     log(QStringLiteral("Offline preprocess complete in %1 s.").arg(formatSeconds(stageTimer.elapsed())));
 
     stageTimer.restart();
-    qint64 algorithmReconstructionMs = 0;
-    if (config.io.reconMethod == ReconMethod::OfflineFBP)
-    {
-        algorithmReconstructionMs = runOfflineFbp(config, projectionStore, stopRequested, log, progress, directPreview);
-    }
-    else if (config.io.reconMethod == ReconMethod::OfflineGridrec)
-    {
-        algorithmReconstructionMs = runOfflineGridrec(config, projectionStore, stopRequested, log, progress, directPreview);
-    }
-    else
-    {
-        throw std::runtime_error("OfflineTomoReconstruction called with non-offline method.");
-    }
+    const qint64 algorithmReconstructionMs =
+        runOfflineFbp(config, projectionStore, stopRequested, log, progress, directPreview);
     if (!stopRequested.load())
     {
         log(QStringLiteral("%1 TIFF slices saved during reconstruction to %2.")

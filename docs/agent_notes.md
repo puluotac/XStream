@@ -2,7 +2,7 @@
 
 This file is for future Codex sessions and maintainers. It records the engineering context that is easy to lose in normal commit messages.
 
-## Current Stable Point - 2026-06-23
+## Reconstruction and Mosaic - 2026-12-16
 
 Repository root on the beamline workstation:
 
@@ -14,7 +14,7 @@ The application is a Windows C++/Qt6/CUDA CT workstation for BL16U2 work. It cur
 
 - File-driven real-time FBP reconstruction.
 - Offline FBP reconstruction.
-- Offline Gridrec reconstruction.
+- Step/fly Mosaic acquisition, coverage preview and float32 volume stitching.
 - Kinetix/PVCAM camera capture and live preview.
 - Kohzu ARIES motor control over TCP/IP.
 
@@ -47,15 +47,12 @@ ctest --test-dir build\vs2022-release --output-on-failure -C Release
 
 ## Important Implementation Notes
 
-- `ReconMethod` has three modes: `RealTimeFBP`, `OfflineFBP`, and `OfflineGridrec`.
-- Old JSON without `IO.RECON_METHOD` defaults to `RealTimeFBP`.
-- Offline algorithms intentionally do not use the real-time full CPU volume path.
-- Offline FBP/Gridrec keep a preprocessed `projectionStack [angle,z,x]` in CPU RAM, reconstruct one `zChunk` at a time, and enqueue TIFF saving as chunks complete.
-- Offline FBP/Gridrec currently ignore `PHASE.ENABLE`. Phase retrieval should be handled in camera-side preprocessing or by pointing `WATCH_DIR` to preprocessed projection images.
-- `RAW Volume` output was intentionally removed from the product UI/config path. Production output is concurrent 16-bit TIFF slices.
-- `IO.TIFF_THREADS` controls TIFF writer thread count. UI range is `1..64`, default `16`.
-- Offline FBP/Gridrec use GPU-side `float32 -> uint16` conversion through `launchConvertFloatVolumeToUint16()` before downloading chunk data to CPU.
-- Save window is calibrated from the center zChunk using fixed percentiles, then reused for the whole dataset. This avoids per-slice contrast changes in Avizo.
+- `ReconMethod` supports `RealTimeFBP` and `OfflineFBP`. An explicit unknown method in a job must fail rather than changing the reconstruction.
+- Both FBP paths use the detector coordinate defined in `src/core/common/SliceGeometry.h`. Offline slices created before 2026-12-14 have a different orientation. Never add a new coordinate version to old slices.
+- Offline FBP preprocesses in batches, optionally applies Paganin on the GPU, and stores the projections in a temporary Z-major file. It reconstructs one Z chunk at a time.
+- Ordinary 16-bit output uses one calibrated window per dataset. Mosaic forces OfflineFBP, 32-bit TIFF, 256 px extension at each end and no inward taper.
+- The production Mosaic fuser uses measured controller positions and fixed BL16U2 placement signs. Multi-slice NCC and a joint robust fit refine XY translation and rotation for each tile. Z stays mechanical. Check the registration warnings for disconnected groups and weak overlaps. The two-dimensional projection preview has its own independent alignment. See [Mosaic](mosaic_ct.md) for indexing, direction and verification.
+- `IO.TIFF_THREADS` controls TIFF writer concurrency.
 - Kinetix preview is intentionally throttled before the UI signal path. Full 3200x3200 frames are too large to emit/render at every exposure; capture queues still receive every non-preview frame, while the UI receives enough frames for live display.
 - PVCAM internal capture now normalizes `PARAM_EXP_RES` to millisecond units before `pl_exp_setup_seq` and converts UI exposure milliseconds to the active PVCAM units. On the beamline Kinetix, leaving exposure resolution implicit can make sequence acquisition set up successfully but stay in `EXPOSURE_IN_PROGRESS` until timeout. The worker also logs the selected exposure mode and resolution.
 - Kinetix exposure UI is `value + unit` (`us/ms/s`). The worker preserves physical exposure time by selecting the requested PVCAM exposure resolution when available, otherwise falling back to milliseconds and converting units.
@@ -68,22 +65,9 @@ After adding `AppConfig::io.tiffThreads`, an incremental Release build produced 
 
 The old nested Debug executable can remain at `build\vs2022-debug\Debug\ct_workstation_app.exe` from an older Visual Studio-generator build. Current CMake presets generate Ninja executables directly at `build\vs2022-debug\ct_workstation_app.exe` and `build\vs2022-release\ct_workstation_app.exe`. If camera logs do not show `App executable`, `Build stamp`, or PVCAM exposure-resolution diagnostics, the user is likely running an obsolete exe path.
 
-## Smoke Verification From 2026-06-23
+## Offline smoke verification
 
-Commands:
-
-```powershell
-$env:PATH='E:\OpenCV\build\x64\vc16\bin;' + $env:PATH
-build\vs2022-release\ct_reconstruct_headless.exe E:\2026_Chun\2026_06_09\ct_stream_smoke_data\smoke_fbp.json --method offline-fbp --batch 4 --z 16 --tiff-threads 4
-build\vs2022-release\ct_reconstruct_headless.exe E:\2026_Chun\2026_06_09\ct_stream_smoke_data\smoke_gridrec.json --method offline-gridrec --batch 4 --z 16 --tiff-threads 4
-```
-
-Results:
-
-- Offline FBP smoke exited with code `0`.
-- Offline Gridrec smoke exited with code `0`.
-- `recon_params.json` wrote `"TIFF_THREADS": 4`.
-- `SAVE_MODE` was not written.
+Run `ctest --preset test-release --output-on-failure` after a Release build. The CUDA geometry test covers the normal 16-bit output, float32 Mosaic, a nonzero starting angle, forward/reverse ordering and two Z layers. See [the validation record](mosaic_validation.md) for beamline data checks.
 
 ## Hardware Context
 

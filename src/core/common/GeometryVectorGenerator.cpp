@@ -1,23 +1,19 @@
 #include "core/common/GeometryVectorGenerator.h"
 
-#include <cmath>
+#include "core/common/SliceGeometry.h"
 
 namespace ct
 {
 
 std::vector<double> GeometryVectorGenerator::createParallel3dVectors(const GeometryConfig& geometry)
 {
-    constexpr double pi = 3.14159265358979323846;
     std::vector<double> vectors(static_cast<size_t>(geometry.totalAngles) * 12, 0.0);
 
     for (int i = 0; i < geometry.totalAngles; ++i)
     {
-        const double angle = static_cast<double>(i) * (pi / static_cast<double>(geometry.totalAngles))
-            + static_cast<double>(geometry.angleOffsetDeg) * pi / 180.0;
-        const double rx = std::sin(angle);
-        const double ry = -std::cos(angle);
-        const double ux = std::cos(angle);
-        const double uy = std::sin(angle);
+        const auto [ux, uy] = sliceGeometry::detectorDirection(i, geometry.totalAngles, geometry.angleOffsetDeg);
+        const double rx = uy;
+        const double ry = -ux;
 
         const size_t base = static_cast<size_t>(i) * 12;
         vectors[base + 0] = rx;

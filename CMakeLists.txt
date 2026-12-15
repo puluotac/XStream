@@ -96,10 +96,15 @@ add_library(ct_workstation_core STATIC
     src/core/acq/CtTiffWriter.h
     src/core/acq/CtTiffWriter.cpp
     src/core/stitch/Mosaic.h
+    src/core/stitch/MosaicRegistration.h
+    src/core/stitch/MosaicRegistration.cpp
+    src/core/stitch/ProjectionPreview.cpp
     src/core/stitch/Mosaic.cpp
     src/core/config/AppConfig.h
     src/core/config/AppConfig.cpp
     src/core/common/GeometryVectorGenerator.h
+    src/core/common/SliceGeometry.h
+    src/core/io/ReconstructionRecord.h
     src/core/common/GeometryVectorGenerator.cpp
     src/core/common/PreviewRenderWorker.h
     src/core/common/PreviewRenderWorker.cpp
@@ -175,6 +180,8 @@ qt_add_executable(ct_workstation_app
     src/ui/ContrastHistogramWidget.cpp
     src/ui/MainWindow.h
     src/ui/MainWindow.cpp
+    src/ui/MainWindowProjectionPreview.cpp
+    src/ui/MainWindowMosaicReconstruction.cpp
     src/ui/MainWindowMosaic.cpp
     src/ui/ZoomPanImageView.h
     src/ui/ZoomPanImageView.cpp
@@ -314,9 +321,31 @@ endif()
 
 add_executable(ct_mosaic tools/ct_mosaic.cpp)
 target_link_libraries(ct_mosaic PRIVATE ct_workstation_core Qt6::Core)
-add_dependencies(ct_workstation_app ct_mosaic)
 add_test(NAME ct_mosaic_tests COMMAND ct_mosaic --test)
 add_executable(ct_mosaic_motion_tests tests/mosaic_motion_tests.cpp)
 target_link_libraries(ct_mosaic_motion_tests PRIVATE ct_workstation_core Qt6::Core Qt6::Network)
 add_test(NAME ct_mosaic_motion_tests COMMAND ct_mosaic_motion_tests)
 set_tests_properties(ct_mosaic_motion_tests PROPERTIES TIMEOUT 40)
+
+add_executable(ct_mosaic_fly_tests tests/mosaic_fly_tests.cpp)
+target_link_libraries(ct_mosaic_fly_tests PRIVATE ct_workstation_core Qt6::Core)
+add_test(NAME ct_mosaic_fly_tests COMMAND ct_mosaic_fly_tests)
+set_tests_properties(ct_mosaic_fly_tests PROPERTIES TIMEOUT 90)
+
+set(CT_APP_OUTPUT_NAME "ct_workstation_app" CACHE STRING "Application binary filename")
+set_target_properties(ct_workstation_app PROPERTIES OUTPUT_NAME "${CT_APP_OUTPUT_NAME}")
+
+add_executable(ct_projection_preview_tests tests/projection_preview_tests.cpp)
+target_link_libraries(ct_projection_preview_tests PRIVATE ct_workstation_core Qt6::Core)
+add_test(NAME ct_projection_preview_tests COMMAND ct_projection_preview_tests)
+set_tests_properties(ct_projection_preview_tests PROPERTIES TIMEOUT 120)
+
+add_executable(ct_mosaic_fbp_geometry_tests tests/mosaic_fbp_geometry_tests.cpp)
+target_link_libraries(ct_mosaic_fbp_geometry_tests PRIVATE ct_workstation_core Qt6::Core)
+add_test(NAME ct_mosaic_fbp_geometry_tests COMMAND ct_mosaic_fbp_geometry_tests)
+set_tests_properties(ct_mosaic_fbp_geometry_tests PROPERTIES TIMEOUT 120)
+
+add_executable(ct_mosaic_registration_tests tests/mosaic_registration_tests.cpp)
+target_link_libraries(ct_mosaic_registration_tests PRIVATE ct_workstation_core Qt6::Core)
+add_test(NAME ct_mosaic_registration_tests COMMAND ct_mosaic_registration_tests)
+set_tests_properties(ct_mosaic_registration_tests PROPERTIES TIMEOUT 90)

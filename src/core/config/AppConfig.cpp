@@ -6,6 +6,7 @@
 #include <QJsonParseError>
 
 #include <algorithm>
+#include <limits>
 #include <type_traits>
 
 namespace ct
@@ -92,6 +93,7 @@ AppConfig AppConfig::fromJsonObject(const QJsonObject& object)
     cfg.preprocess.method = PreprocessMethod::Log;
     cfg.preprocess.airValue = 1.0f;
     cfg.preprocess.taperWidth = readValue(preprocessObj, "TAPER_WIDTH", cfg.preprocess.taperWidth);
+    cfg.preprocess.edgeExtendPx = std::clamp(readValue(preprocessObj, "EDGE_EXTEND_PX", cfg.preprocess.edgeExtendPx), 0, 1024);
     cfg.preprocess.filterType = filterTypeFromString(
         readValue(preprocessObj, "FILTER_TYPE", toString(cfg.preprocess.filterType)));
     cfg.preprocess.flatGap = std::max(0, readValue(preprocessObj, "FLAT_GAP", cfg.preprocess.flatGap));
@@ -155,7 +157,8 @@ AppConfig AppConfig::fromJsonObject(const QJsonObject& object)
         360.0);
     cfg.ctAcquisitionUi.modeIndex = std::clamp(readValue(ctAcqObj, "MODE_INDEX", cfg.ctAcquisitionUi.modeIndex), 0, 3);
     cfg.ctAcquisitionUi.savePath = readValue(ctAcqObj, "SAVE_PATH", cfg.ctAcquisitionUi.savePath);
-    cfg.ctAcquisitionUi.projectionNum = std::clamp(readValue(ctAcqObj, "PROJECTION_NUM", cfg.ctAcquisitionUi.projectionNum), 1, 20000);
+    cfg.ctAcquisitionUi.projectionNum = std::clamp(readValue(ctAcqObj, "PROJECTION_NUM", cfg.ctAcquisitionUi.projectionNum),
+        1, cfg.ctAcquisitionUi.modeIndex == 2 ? std::numeric_limits<int>::max() : 20000);
     const int legacyFlatGap = std::clamp(readValue(ctAcqObj, "FLAT_GAP", cfg.ctAcquisitionUi.stepFlatGap), 0, 20000);
     const double legacyFlatMove = std::clamp(readValue(ctAcqObj, "FLAT_MOVE_UM", cfg.ctAcquisitionUi.stepFlatMoveUm), -500000.0, 500000.0);
     const int legacyFlatNum = std::clamp(readValue(ctAcqObj, "FLAT_NUM", cfg.ctAcquisitionUi.stepFlatNum), 0, 10000);
@@ -167,6 +170,19 @@ AppConfig AppConfig::fromJsonObject(const QJsonObject& object)
     cfg.ctAcquisitionUi.flyLeadAngleDeg = std::clamp(readValue(ctAcqObj, "FLY_LEAD_ANGLE_DEG", cfg.ctAcquisitionUi.flyLeadAngleDeg), 0.0, 90.0);
     cfg.ctAcquisitionUi.rawFrameStride = std::clamp(readValue(ctAcqObj, "RAW_FRAME_STRIDE", cfg.ctAcquisitionUi.rawFrameStride), 1, 1000000);
     cfg.ctAcquisitionUi.tiffThreads = std::clamp(readValue(ctAcqObj, "TIFF_THREADS", cfg.ctAcquisitionUi.tiffThreads), 1, 16);
+    cfg.ctAcquisitionUi.mosaicX0StartUm = readValue(ctAcqObj, "MOSAIC_X0_START_UM", cfg.ctAcquisitionUi.mosaicX0StartUm);
+    cfg.ctAcquisitionUi.mosaicX0StepUm = readValue(ctAcqObj, "MOSAIC_X0_STEP_UM", cfg.ctAcquisitionUi.mosaicX0StepUm);
+    cfg.ctAcquisitionUi.mosaicX0Count = std::clamp(readValue(ctAcqObj, "MOSAIC_X0_COUNT", cfg.ctAcquisitionUi.mosaicX0Count), 1, 1000);
+    cfg.ctAcquisitionUi.mosaicX90StartUm = readValue(ctAcqObj, "MOSAIC_X90_START_UM", cfg.ctAcquisitionUi.mosaicX90StartUm);
+    cfg.ctAcquisitionUi.mosaicX90StepUm = readValue(ctAcqObj, "MOSAIC_X90_STEP_UM", cfg.ctAcquisitionUi.mosaicX90StepUm);
+    cfg.ctAcquisitionUi.mosaicX90Count = std::clamp(readValue(ctAcqObj, "MOSAIC_X90_COUNT", cfg.ctAcquisitionUi.mosaicX90Count), 1, 1000);
+    cfg.ctAcquisitionUi.mosaicZStartUm = readValue(ctAcqObj, "MOSAIC_Z_START_UM", cfg.ctAcquisitionUi.mosaicZStartUm);
+    cfg.ctAcquisitionUi.mosaicZStepUm = readValue(ctAcqObj, "MOSAIC_Z_STEP_UM", cfg.ctAcquisitionUi.mosaicZStepUm);
+    cfg.ctAcquisitionUi.mosaicZCount = std::clamp(readValue(ctAcqObj, "MOSAIC_Z_COUNT", cfg.ctAcquisitionUi.mosaicZCount), 1, 1000);
+    cfg.ctAcquisitionUi.mosaicFormalProjectionCount = std::clamp(readValue(ctAcqObj, "MOSAIC_FORMAL_PROJECTION_COUNT", cfg.ctAcquisitionUi.mosaicFormalProjectionCount), 1, 20000);
+    cfg.ctAcquisitionUi.mosaicFormalScanMode = std::clamp(readValue(ctAcqObj, "MOSAIC_FORMAL_SCAN_MODE", 0), 0, 1);
+    cfg.ctAcquisitionUi.mosaicStepFlatGap = std::clamp(readValue(ctAcqObj, "MOSAIC_STEP_FLAT_GAP", 0), 0, 20000);
+    cfg.ctAcquisitionUi.mosaicFlyFlatCount = std::clamp(readValue(ctAcqObj, "MOSAIC_FLY_FLAT_COUNT", 10), 0, 10000);
 
     cfg.mosaic = MosaicConfig::fromJson(object.value("MOSAIC").toObject());
 
@@ -233,7 +249,8 @@ AppConfig AppConfig::loadFromJsonFile(const QString& filePath)
     return config;
 }
 
-bool AppConfig::tryLoadFromJsonFile(const QString& filePath, AppConfig* outConfig, QString* errorMessage)
+bool AppConfig::tryLoadFromJsonFile(const QString& filePath, AppConfig* outConfig, QString* errorMessage,
+                                    bool restoreUiSession)
 {
     if (outConfig == nullptr)
     {
@@ -283,6 +300,11 @@ bool AppConfig::tryLoadFromJsonFile(const QString& filePath, AppConfig* outConfi
         return false;
     }
 
+    if (!restoreUiSession && !hasSupportedReconMethod(doc.object()))
+    {
+        if (errorMessage) *errorMessage = QStringLiteral("Unsupported reconstruction method. Choose OfflineFBP or RealTimeFBP.");
+        return false;
+    }
     *outConfig = fromJsonObject(doc.object());
     return true;
 }
@@ -320,6 +342,7 @@ QJsonObject AppConfig::toJsonObject() const
 
     QJsonObject preprocessObj;
     preprocessObj["TAPER_WIDTH"] = preprocess.taperWidth;
+    preprocessObj["EDGE_EXTEND_PX"] = preprocess.edgeExtendPx;
     preprocessObj["FILTER_TYPE"] = toString(preprocess.filterType);
     preprocessObj["FLAT_GAP"] = preprocess.flatGap;
     preprocessObj["FLAT_NUM"] = preprocess.flatNum;
@@ -376,6 +399,19 @@ QJsonObject AppConfig::toJsonObject() const
     ctAcqObj["FLY_LEAD_ANGLE_DEG"] = ctAcquisitionUi.flyLeadAngleDeg;
     ctAcqObj["RAW_FRAME_STRIDE"] = ctAcquisitionUi.rawFrameStride;
     ctAcqObj["TIFF_THREADS"] = ctAcquisitionUi.tiffThreads;
+    ctAcqObj["MOSAIC_X0_START_UM"] = ctAcquisitionUi.mosaicX0StartUm;
+    ctAcqObj["MOSAIC_X0_STEP_UM"] = ctAcquisitionUi.mosaicX0StepUm;
+    ctAcqObj["MOSAIC_X0_COUNT"] = ctAcquisitionUi.mosaicX0Count;
+    ctAcqObj["MOSAIC_X90_START_UM"] = ctAcquisitionUi.mosaicX90StartUm;
+    ctAcqObj["MOSAIC_X90_STEP_UM"] = ctAcquisitionUi.mosaicX90StepUm;
+    ctAcqObj["MOSAIC_X90_COUNT"] = ctAcquisitionUi.mosaicX90Count;
+    ctAcqObj["MOSAIC_Z_START_UM"] = ctAcquisitionUi.mosaicZStartUm;
+    ctAcqObj["MOSAIC_Z_STEP_UM"] = ctAcquisitionUi.mosaicZStepUm;
+    ctAcqObj["MOSAIC_Z_COUNT"] = ctAcquisitionUi.mosaicZCount;
+    ctAcqObj["MOSAIC_FORMAL_PROJECTION_COUNT"] = ctAcquisitionUi.mosaicFormalProjectionCount;
+    ctAcqObj["MOSAIC_FORMAL_SCAN_MODE"] = ctAcquisitionUi.mosaicFormalScanMode;
+    ctAcqObj["MOSAIC_STEP_FLAT_GAP"] = ctAcquisitionUi.mosaicStepFlatGap;
+    ctAcqObj["MOSAIC_FLY_FLAT_COUNT"] = ctAcquisitionUi.mosaicFlyFlatCount;
     root["CT_ACQUISITION"] = ctAcqObj;
     root["MOSAIC"] = mosaic.toJson();
 
@@ -485,7 +521,6 @@ QString toString(ReconMethod method)
     {
     case ReconMethod::RealTimeFBP: return "RealTimeFBP";
     case ReconMethod::OfflineFBP: return "OfflineFBP";
-    case ReconMethod::OfflineGridrec: return "OfflineGridrec";
     }
     return "RealTimeFBP";
 }
@@ -525,7 +560,7 @@ SaveDepth saveDepthFromString(const QString& value)
     return SaveDepth::Bit16;
 }
 
-ReconMethod reconMethodFromString(const QString& value)
+std::optional<ReconMethod> parseReconMethod(const QString& value)
 {
     if (value.compare("OfflineFBP", Qt::CaseInsensitive) == 0
         || value.compare("offline-fbp", Qt::CaseInsensitive) == 0
@@ -533,13 +568,30 @@ ReconMethod reconMethodFromString(const QString& value)
     {
         return ReconMethod::OfflineFBP;
     }
-    if (value.compare("OfflineGridrec", Qt::CaseInsensitive) == 0
-        || value.compare("offline-gridrec", Qt::CaseInsensitive) == 0
-        || value.compare("Gridrec Tomo", Qt::CaseInsensitive) == 0)
+    if (value.compare("RealTimeFBP", Qt::CaseInsensitive) == 0
+        || value.compare("realtime-fbp", Qt::CaseInsensitive) == 0)
     {
-        return ReconMethod::OfflineGridrec;
+        return ReconMethod::RealTimeFBP;
     }
-    return ReconMethod::RealTimeFBP;
+    return std::nullopt;
+}
+
+ReconMethod reconMethodFromString(const QString& value)
+{
+    // Restore other UI fields from older sessions without selecting live acquisition.
+    return parseReconMethod(value).value_or(ReconMethod::OfflineFBP);
+}
+
+bool hasSupportedReconMethod(const QJsonObject& request)
+{
+    for (const auto &params : {request, request.value("SETTINGS").toObject()})
+    {
+        const auto nested = params.value("RECON_CONFIG").toObject().value("IO").toObject();
+        for (const auto &obj : {params, params.value("IO").toObject(), nested})
+            if (obj.contains("RECON_METHOD") && !parseReconMethod(obj.value("RECON_METHOD").toString()))
+                return false;
+    }
+    return true;
 }
 
 } // namespace ct

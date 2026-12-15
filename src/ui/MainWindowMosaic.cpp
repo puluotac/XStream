@@ -22,6 +22,11 @@
 #include <QStorageInfo>
 #include <QTabWidget>
 #include <QTimer>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QTableWidget>
+#include <QHeaderView>
+#include <QVBoxLayout>
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -30,6 +35,31 @@ namespace ct
 {
 namespace
 {
+QString mosaicAcquisitionDirectory(const QString& input)
+{
+    const QString trimmed = input.trimmed();
+    if (trimmed.isEmpty())
+        throw std::runtime_error("Save Path is empty.");
+    const QString path = QDir::cleanPath(QDir::fromNativeSeparators(trimmed));
+    const QFileInfo info(path);
+    if (info.exists() && !info.isDir())
+        throw std::runtime_error(QString("Save Path is not a directory: %1").arg(path).toStdString());
+    if (info.isDir() && !QDir(path).entryList(
+            QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System).isEmpty())
+        throw std::runtime_error(QString("Save Path contains existing data; choose an empty or new directory: %1")
+                                     .arg(path).toStdString());
+    return path;
+}
+
+PvcamExposureUnit mosaicExposureUnitFromText(const QString& text)
+{
+    if (text.compare(QStringLiteral("us"), Qt::CaseInsensitive) == 0)
+        return PvcamExposureUnit::Microseconds;
+    if (text.compare(QStringLiteral("s"), Qt::CaseInsensitive) == 0)
+        return PvcamExposureUnit::Seconds;
+    return PvcamExposureUnit::Milliseconds;
+}
+
 bool atomicJson(const QString &path, const QJsonObject &o)
 {
     QSaveFile f(path);
@@ -38,193 +68,119 @@ bool atomicJson(const QString &path, const QJsonObject &o)
     auto b = QJsonDocument(o).toJson();
     return f.write(b) == b.size() && f.commit();
 }
-double estimatedMosaicBytes(const MosaicPlan &p, int angles, int flats)
-{
-    const double count = double(p.tiles.size());
-    const double raw = count * p.width * p.height * 2. * (angles + 2. * flats + 2);
-    const double tiles = count * p.width * p.width * p.height * 4.;
-    const auto &c = p.config;
-    const double angle = c.motorToReconDeg * std::acos(-1.) / 180;
-    const double x = std::abs(std::cos(angle)) * c.extentX0Um + std::abs(std::sin(angle)) * c.extentX90Um;
-    const double y = std::abs(std::sin(angle)) * c.extentX0Um + std::abs(std::cos(angle)) * c.extentX90Um;
-    const double fused = x * y * c.extentZUm / std::pow(c.pixelUm, 3) * 4;
-    const double temporary = double(angles) * p.width * p.height * 4;
-    return (raw + tiles + fused + temporary) * 1.1;
-}
 } // namespace
 QWidget *MainWindow::createMosaicPage()
 {
     auto *page = new QWidget(ctModeTabs_);
     auto *form = new QFormLayout(page);
+    form->setRowWrapPolicy(QFormLayout::WrapLongRows);
+    form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
     auto real = [&](double low, double high, int decimals, double value) {
         auto *s = new QDoubleSpinBox(page);
-        s->setRange(low, high);
-        s->setDecimals(decimals);
-        s->setValue(value);
+        s->setRange(low, high); s->setDecimals(decimals); s->setValue(value);
         s->setButtonSymbols(QAbstractSpinBox::NoButtons);
         connect(s, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [this]() { updateMosaicPlan(); });
         return s;
     };
-    mosaicPixel_ = real(0.001, 100, 4, 0.65);
-    mosaicX0_ = real(0.001, 100, 3, 10);
-    mosaicX90_ = real(0.001, 100, 3, 1);
-    mosaicZ_ = real(0.001, 100, 3, 8);
-    mosaicOverlap_ = real(10, 80, 1, 25);
-    mosaicDiameter_ = real(50, 98, 1, 90);
-    mosaicAngle_ = real(-360, 360, 4, 0);
-    mosaicSettle_ = new QSpinBox(page);
-    mosaicSettle_->setRange(0, 60000);
-    mosaicSettle_->setValue(300);
-    mosaicSettle_->setButtonSymbols(QAbstractSpinBox::NoButtons);
-    mosaicX90Sign_ = new QComboBox(page);
-    mosaicX90Sign_->addItems({"+1", "-1"});
-    mosaicZSign_ = new QComboBox(page);
-    mosaicZSign_->addItems({"-1", "+1"});
-    mosaicCalibrated_ = new QCheckBox("Axis mapping calibrated", page);
-    mosaicFlatMove_ = real(-150000, 150000, 2, 0);
-    mosaicFlatCount_ = new QSpinBox(page);
-    mosaicFlatCount_->setRange(1, 10000);
-    mosaicFlatCount_->setValue(10);
-    mosaicFlatCount_->setButtonSymbols(QAbstractSpinBox::NoButtons);
-    form->addRow(new QLabel("Local step CT: X0 / X90 / Z", page));
-    form->addRow("Pixel um", mosaicPixel_);
-    form->addRow("Sample X0 mm", mosaicX0_);
-    form->addRow("Sample X90 mm", mosaicX90_);
-    form->addRow("Sample Z mm", mosaicZ_);
-    form->addRow("Overlap %", mosaicOverlap_);
-    form->addRow("Valid diameter %", mosaicDiameter_);
-    form->addRow("Settle ms", mosaicSettle_);
-    form->addRow("Flat move Y um", mosaicFlatMove_);
-    form->addRow("Flats per group", mosaicFlatCount_);
-    form->addRow("X0 to recon XY deg", mosaicAngle_);
-    form->addRow("X90 handedness", mosaicX90Sign_);
-    form->addRow("Z image direction", mosaicZSign_);
-    form->addRow(mosaicCalibrated_);
-    mosaicPlanLabel_ = new QLabel(page);
-    mosaicPlanLabel_->setWordWrap(true);
-    form->addRow(mosaicPlanLabel_);
-    auto *note = new QLabel("Align sample centre before Start. A new tile is acquired only after R, X0, X90 and Z "
-                            "positioning completes. Uses step flats and 180-degree projections. Mosaic uses flat-only "
-                            "correction; dark frames are not acquired or required.",
-                            page);
-    note->setWordWrap(true);
-    form->addRow(note);
-    mosaicManifestEdit_ = new QLineEdit(page);
-    auto *browse = new QPushButton("Open mosaic manifest", page);
-    connect(browse, &QPushButton::clicked, this, [this]() {
-        auto p = QFileDialog::getOpenFileName(this, "Mosaic acquisition manifest", {}, "JSON (*.json)");
-        if (!p.isEmpty())
-            mosaicManifestEdit_->setText(p);
-    });
-    form->addRow(browse);
-    form->addRow("Mosaic manifest", mosaicManifestEdit_);
-    mosaicTileReconName_ = new QLineEdit("Recon", page);
-    mosaicOutputName_ = new QLineEdit("MosaicRecon", page);
-    mosaicRegistration_ = new QLineEdit(page);
-    form->addRow("Tile recon folder", mosaicTileReconName_);
-    form->addRow("Output folder", mosaicOutputName_);
-    form->addRow("Reuse registration JSON", mosaicRegistration_);
-    mosaicStitchButton_ = new QPushButton("Register and stitch volumes", page);
-    mosaicTestButton_ = new QPushButton("Synthetic pipeline test (no motion)", page);
-    connect(mosaicStitchButton_, &QPushButton::clicked, this, [this]() { launchMosaicStitch(false); });
-    connect(mosaicTestButton_, &QPushButton::clicked, this, [this]() { launchMosaicStitch(true); });
-    form->addRow(mosaicStitchButton_);
-    form->addRow(mosaicTestButton_);
-    auto *requeue = new QPushButton("Reconstruct all tiles with current parameters", page);
-    connect(requeue, &QPushButton::clicked, this, &MainWindow::queueMosaicReconstruction);
-    form->addRow(requeue);
-    auto *stop = new QPushButton("Stop stitching", page);
-    connect(stop, &QPushButton::clicked, this, [this]() {
-        mosaicAutoFusionManifest_.clear();
-        if (mosaicProcess_ && mosaicProcess_->state() != QProcess::NotRunning)
-            mosaicProcess_->write("stop\n");
-    });
-    form->addRow(stop);
-    connect(mosaicCalibrated_, &QCheckBox::toggled, this, [this]() { updateMosaicPlan(); });
-    connect(mosaicAngle_, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [this]() {
-        if (!applyingConfig_)
-            mosaicCalibrated_->setChecked(false);
-    });
-    for (auto *combo : {mosaicX90Sign_, mosaicZSign_})
-        connect(combo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this]() {
-            if (!applyingConfig_)
-                mosaicCalibrated_->setChecked(false);
-        });
-    for (auto *s : {cameraRoiWidthSpin_, cameraRoiHeightSpin_})
+    auto integer = [&](int low, int high, int value) {
+        auto *s = new QSpinBox(page);
+        s->setRange(low, high); s->setValue(value); s->setButtonSymbols(QAbstractSpinBox::NoButtons);
         connect(s, qOverload<int>(&QSpinBox::valueChanged), this, [this]() { updateMosaicPlan(); });
-    connect(ctProjectionNumSpin_, qOverload<int>(&QSpinBox::valueChanged), this, [this]() { updateMosaicPlan(); });
-    connect(mosaicFlatCount_, qOverload<int>(&QSpinBox::valueChanged), this, [this]() { updateMosaicPlan(); });
-    auto *scroll = new QScrollArea(ctModeTabs_);
-    scroll->setObjectName("mosaicPage");
-    scroll->setWidgetResizable(true);
-    scroll->setFrameShape(QFrame::NoFrame);
-    scroll->setWidget(page);
-    scroll->setMinimumHeight(200);
-    scroll->setMaximumHeight(400);
-    return scroll;
+        return s;
+    };
+    form->addRow(new QLabel("Mosaic pre-acquisition: 0° X0/Z and 90° X90/Z projection maps", page));
+    mosaicPixelSpin_ = real(0.000001, 10000, 6, 0.65);
+    mosaicPixelSpin_->setObjectName("mosaicPixelSizeUm");
+    mosaicPixelSpin_->setToolTip(QStringLiteral("样品平面有效像素尺寸，供 Mosaic 预览、正式采集和重建使用。"));
+    form->addRow(QStringLiteral("像素尺寸（μm/像素）"), mosaicPixelSpin_);
+    form->addRow(new QLabel("One projection per position. Z uses the same origin, step and count in both phases. Signed steps define direction; odd Z rows run in reverse order.", page));
+    mosaicPreviewX0Start_ = real(-100000, 100000, 3, 0); mosaicPreviewX0Step_ = real(-100000, 100000, 3, 1000); mosaicPreviewX0Count_ = integer(1, 1000, 1);
+    mosaicPreviewX90Start_ = real(-100000, 100000, 3, 0); mosaicPreviewX90Step_ = real(-100000, 100000, 3, 1000); mosaicPreviewX90Count_ = integer(1, 1000, 1);
+    mosaicPreviewZStart_ = real(-100000, 100000, 3, 0); mosaicPreviewZStep_ = real(-100000, 100000, 3, 1000); mosaicPreviewZCount_ = integer(1, 1000, 1);
+    form->addRow(new QLabel("At R=0° (X0/Z map)", page));
+    form->addRow("X0 start (um)", mosaicPreviewX0Start_); form->addRow("X0 step (um, signed)", mosaicPreviewX0Step_); form->addRow("X0 positions", mosaicPreviewX0Count_);
+    form->addRow(new QLabel("At R=90° (X90/Z map)", page));
+    form->addRow("X90 start (um)", mosaicPreviewX90Start_); form->addRow("X90 step (um, signed)", mosaicPreviewX90Step_); form->addRow("X90 positions", mosaicPreviewX90Count_);
+    form->addRow(new QLabel("Shared height rows", page));
+    form->addRow("Z start (um)", mosaicPreviewZStart_); form->addRow("Z step (um, signed)", mosaicPreviewZStep_); form->addRow("Z positions", mosaicPreviewZCount_);
+    mosaicPreviewPlanLabel_ = new QLabel(page); mosaicPreviewPlanLabel_->setWordWrap(true); form->addRow(mosaicPreviewPlanLabel_);
+    mosaicPreviewStartButton_ = new QPushButton("Start projection coverage preview", page);
+    connect(mosaicPreviewStartButton_, &QPushButton::clicked, this, &MainWindow::startMosaicAcquisition); form->addRow(mosaicPreviewStartButton_);
+    mosaicFormalStartButton_ = new QPushButton("Start formal Mosaic CT (X90 × X0 × Z)", page);
+    connect(mosaicFormalStartButton_, &QPushButton::clicked, this, &MainWindow::startMosaicFormalAcquisition); form->addRow(mosaicFormalStartButton_);
+    mosaicFormalProjectionCount_ = integer(1, 20000, 1080);
+    form->addRow("Formal CT projections", mosaicFormalProjectionCount_);
+    mosaicFormalScanMode_ = new QComboBox(page);
+    mosaicFormalScanMode_->setObjectName("mosaicFormalScanMode");
+    mosaicFormalScanMode_->addItems({"Step CT", "Fly CT"});
+    form->addRow("Formal scan mode", mosaicFormalScanMode_);
+    mosaicFormalFlatMove_ = real(-150000, 150000, 3, 10000);
+    mosaicFormalFlatCount_ = integer(0, 10000, 10);
+    mosaicFormalFlatGap_ = integer(0, 20000, 0);
+    mosaicFormalFlyFlatCount_ = integer(0, 10000, 10);
+    mosaicFormalFlatGap_->setObjectName("mosaicStepFlatGap");
+    mosaicFormalFlatCount_->setObjectName("mosaicStepFlatCount");
+    mosaicFormalFlyFlatCount_->setObjectName("mosaicFlyFlatCount");
+    mosaicFormalFlatGap_->setToolTip("Start/end flats are always taken when enabled. 0 disables intermediate flats.");
+    mosaicFormalFlyFlatCount_->setToolTip("Number of flats at EACH end of every tile; 0 disables flats.");
+    form->addRow("Shared Y flat move (um)", mosaicFormalFlatMove_);
+    form->addRow("Step: flats every N projections", mosaicFormalFlatGap_);
+    form->addRow("Step: flats per group", mosaicFormalFlatCount_);
+    form->addRow("Fly: flats at each end", mosaicFormalFlyFlatCount_);
+    auto updateMode = [this, form]() {
+        const bool fly = mosaicFormalScanMode_->currentIndex() == 1;
+        form->setRowVisible(mosaicFormalFlatGap_, !fly);
+        form->setRowVisible(mosaicFormalFlatCount_, !fly);
+        form->setRowVisible(mosaicFormalFlyFlatCount_, fly);
+    };
+    connect(mosaicFormalScanMode_, qOverload<int>(&QComboBox::currentIndexChanged), this, updateMode);
+    updateMode();
+    auto *preview = new QPushButton("Preview planned positions (no motion)", page); connect(preview, &QPushButton::clicked, this, &MainWindow::previewMosaicPlan); form->addRow(preview);
+    auto *note = new QLabel("Coverage preview takes one flat at each direction start using Shared Y flat move, then one projection per position. Formal CT reconstructs verified tiles sequentially while acquiring subsequent tiles. Fly uses the current Timing calibration and Fly allowed-blur setting.", page); note->setWordWrap(true); form->addRow(note);
+    for (auto* label : page->findChildren<QLabel*>()) label->setWordWrap(true);
+    auto *scroll = new QScrollArea(ctModeTabs_); scroll->setObjectName("mosaicPage"); scroll->setWidgetResizable(true); scroll->setFrameShape(QFrame::NoFrame); scroll->setWidget(page); scroll->setMinimumHeight(200); scroll->setMaximumHeight(500);
+    updateMosaicPlan(); return scroll;
+}void MainWindow::previewMosaicPlan()
+{
+    QDialog dialog(this); dialog.setWindowTitle("Mosaic preview positions (no motion)");
+    auto *layout = new QVBoxLayout(&dialog);
+    auto *note = new QLabel("Targets are absolute positions entered in the preview page. Signed steps control direction; Z rows are shared and serpentine.", &dialog); note->setWordWrap(true); layout->addWidget(note);
+    const int nx0 = mosaicPreviewX0Count_->value(), nx90 = mosaicPreviewX90Count_->value(), nz = mosaicPreviewZCount_->value();
+    auto *table = new QTableWidget(nx0 * nz + nx90 * nz, 7, &dialog);
+    table->setHorizontalHeaderLabels({"Index", "Phase", "X index", "Z index", "R deg", "Transverse um", "Z um"}); table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    int row = 0;
+    for (int phase = 0; phase < 2; ++phase) {
+        const int nx = phase == 0 ? nx0 : nx90; const double start = phase == 0 ? mosaicPreviewX0Start_->value() : mosaicPreviewX90Start_->value(); const double step = phase == 0 ? mosaicPreviewX0Step_->value() : mosaicPreviewX90Step_->value();
+        for (int iz = 0; iz < nz; ++iz) for (int seq = 0; seq < nx; ++seq) {
+            const int ix = (iz & 1) ? nx - 1 - seq : seq;
+            table->setItem(row,0,new QTableWidgetItem(QString::number(row+1))); table->setItem(row,1,new QTableWidgetItem(phase == 0 ? "R0/X0" : "R90/X90")); table->setItem(row,2,new QTableWidgetItem(QString::number(ix+1))); table->setItem(row,3,new QTableWidgetItem(QString::number(iz+1))); table->setItem(row,4,new QTableWidgetItem(QString::number(ctBeginningAngleSpin_->value() + (phase ? 90. : 0.), 'f', 4))); table->setItem(row,5,new QTableWidgetItem(QString::number(start + ix * step, 'f', 3))); table->setItem(row,6,new QTableWidgetItem(QString::number(mosaicPreviewZStart_->value() + iz * mosaicPreviewZStep_->value(), 'f', 3))); ++row;
+        }
+    }
+    table->resizeColumnsToContents(); layout->addWidget(table); auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, &dialog); connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject); layout->addWidget(buttons); dialog.resize(850,500); dialog.exec();
 }
 MosaicConfig MainWindow::mosaicConfigFromUi() const
 {
     MosaicConfig c;
-    if (!mosaicPixel_)
-        return c;
-    c.pixelUm = mosaicPixel_->value();
-    c.extentX0Um = mosaicX0_->value() * 1000;
-    c.extentX90Um = mosaicX90_->value() * 1000;
-    c.extentZUm = mosaicZ_->value() * 1000;
-    c.overlap = mosaicOverlap_->value() / 100;
-    c.usableDiameter = mosaicDiameter_->value() / 100;
-    c.settleMs = mosaicSettle_->value();
-    c.flatMoveUm = mosaicFlatMove_->value();
-    c.flatCount = mosaicFlatCount_->value();
-    c.calibrated = mosaicCalibrated_->isChecked();
-    c.motorToReconDeg = mosaicAngle_->value();
-    c.x90Sign = mosaicX90Sign_->currentText().toInt();
-    c.zSign = mosaicZSign_->currentText().toInt();
-    return c;
+    if (!mosaicPreviewX0Start_) return c;
+    c.pixelUm = mosaicPixelSpin_->value();
+    c.flatMoveUm = mosaicFormalFlatMove_->value();
+    c.flatCount = mosaicFormalFlatCount_->value();
+    c.previewX0StartUm = mosaicPreviewX0Start_->value(); c.previewX0StepUm = mosaicPreviewX0Step_->value(); c.previewX0Count = mosaicPreviewX0Count_->value(); c.previewX90StartUm = mosaicPreviewX90Start_->value(); c.previewX90StepUm = mosaicPreviewX90Step_->value(); c.previewX90Count = mosaicPreviewX90Count_->value(); c.previewZStartUm = mosaicPreviewZStart_->value(); c.previewZStepUm = mosaicPreviewZStep_->value(); c.previewZCount = mosaicPreviewZCount_->value(); return c;
 }
 void MainWindow::applyMosaicConfig(const MosaicConfig &c)
 {
-    mosaicPixel_->setValue(c.pixelUm);
-    mosaicX0_->setValue(c.extentX0Um / 1000);
-    mosaicX90_->setValue(c.extentX90Um / 1000);
-    mosaicZ_->setValue(c.extentZUm / 1000);
-    mosaicOverlap_->setValue(c.overlap * 100);
-    mosaicDiameter_->setValue(c.usableDiameter * 100);
-    mosaicSettle_->setValue(c.settleMs);
-    mosaicFlatMove_->setValue(c.flatMoveUm);
-    mosaicFlatCount_->setValue(c.flatCount);
-    mosaicAngle_->setValue(c.motorToReconDeg);
-    mosaicX90Sign_->setCurrentIndex(c.x90Sign == 1 ? 0 : 1);
-    mosaicZSign_->setCurrentIndex(c.zSign == -1 ? 0 : 1);
-    mosaicCalibrated_->setChecked(c.calibrated);
-    updateMosaicPlan();
+    mosaicPixelSpin_->setValue(c.pixelUm);
+    mosaicFormalFlatMove_->setValue(c.flatMoveUm);
+    mosaicFormalFlatCount_->setValue(c.flatCount);
+    if (!mosaicPreviewX0Start_) return;
+    mosaicPreviewX0Start_->setValue(c.previewX0StartUm); mosaicPreviewX0Step_->setValue(c.previewX0StepUm); mosaicPreviewX0Count_->setValue(c.previewX0Count); mosaicPreviewX90Start_->setValue(c.previewX90StartUm); mosaicPreviewX90Step_->setValue(c.previewX90StepUm); mosaicPreviewX90Count_->setValue(c.previewX90Count); mosaicPreviewZStart_->setValue(c.previewZStartUm); mosaicPreviewZStep_->setValue(c.previewZStepUm); mosaicPreviewZCount_->setValue(c.previewZCount); updateMosaicPlan();
 }
 void MainWindow::updateMosaicPlan()
 {
-    if (!mosaicPlanLabel_ || !mosaicCalibrated_)
-        return;
-    try
-    {
-        auto p = makeMosaicPlan(mosaicConfigFromUi(), cameraRoiWidthSpin_->value(), cameraRoiHeightSpin_->value());
-        mosaicPlanLabel_->setText(
-            QString("%1 tiles; valid core %2 x %3 mm. Storage estimate %4 TiB (raw, float tiles, fusion, temporary, "
-                    "10% margin). %5")
-                .arg(p.tiles.size())
-                .arg(p.coreXUm / 1000, 0, 'f', 3)
-                .arg(p.coreYUm / 1000, 0, 'f', 3)
-                .arg(estimatedMosaicBytes(p, ctProjectionNumSpin_->value(), mosaicFlatCount_->value()) /
-                         std::pow(1024., 4),
-                     0, 'f', 2)
-                .arg(p.config.calibrated ? "Axis mapping confirmed."
-                                         : "Calibrate mapping before hardware acquisition."));
-    }
-    catch (const std::exception &e)
-    {
-        mosaicPlanLabel_->setText(QString::fromUtf8(e.what()));
-    }
-}
-void MainWindow::setMosaicLocked(bool locked)
+    if (!mosaicPreviewPlanLabel_) return;
+    const int n0 = mosaicPreviewX0Count_->value() * mosaicPreviewZCount_->value(), n90 = mosaicPreviewX90Count_->value() * mosaicPreviewZCount_->value();
+    mosaicPreviewPlanLabel_->setText(QString("Preview plan: R=0 %1 positions + R=90 %2 positions = %3 projections + 2 flats; shared Z rows=%4. One flat per direction using Shared Y flat move.").arg(n0).arg(n90).arg(n0+n90).arg(mosaicPreviewZCount_->value()));
+}void MainWindow::setMosaicLocked(bool locked)
 {
     for (auto *w : {static_cast<QWidget *>(ctModeTabs_), static_cast<QWidget *>(ctSavePathEdit_),
                     static_cast<QWidget *>(ctProjectionNumSpin_), static_cast<QWidget *>(ctBeginningAngleSpin_),
@@ -250,285 +206,443 @@ void MainWindow::setMosaicLocked(bool locked)
 }
 void MainWindow::startMosaicAcquisition()
 {
-    if (mosaicRunning_ || ctRunning_ || timingCalibrationRunning_ ||
-        (mosaicProcess_ && mosaicProcess_->state() != QProcess::NotRunning))
-    {
-        appendLog("Mosaic cannot start while acquisition is busy.");
-        return;
-    }
+    if (mosaicRunning_ || ctRunning_ || timingCalibrationRunning_ || controller_.isBusy())
+    { appendLog("Finish active acquisition/reconstruction jobs before starting Mosaic preview."); return; }
     try
     {
-        if (!motorConnected_ || !cameraWorker_ || !ctWriter_ || ctHardwareStopPending_ ||
-            (ctRecoveryPending_ && !ctRecoveryConfirmed_))
+        if (!motorConnected_ || !cameraWorker_ || ctHardwareStopPending_ || (ctRecoveryPending_ && !ctRecoveryConfirmed_))
             throw std::runtime_error("Hardware is not ready or recovery is pending.");
-        mosaicPlan_ = makeMosaicPlan(mosaicConfigFromUi(), cameraRoiWidthSpin_->value(), cameraRoiHeightSpin_->value());
-        if (!mosaicPlan_.config.calibrated)
-            throw std::runtime_error("Calibrate the X0/X90/Z to reconstruction coordinate mapping first.");
-        mosaicRoot_ = QDir::cleanPath(ctSavePathEdit_->text().trimmed());
-        if (ctSavePathEdit_->text().trimmed().isEmpty() || QFileInfo::exists(mosaicRoot_))
-            throw std::runtime_error("Mosaic Save Path must be a new directory.");
-        QString existing = QFileInfo(mosaicRoot_).absolutePath();
-        while (!QFileInfo::exists(existing))
-        {
-            QString parent = QFileInfo(existing).absolutePath();
-            if (parent == existing)
-                break;
-            existing = parent;
-        }
-        QStorageInfo storage(existing);
-        const double required =
-            estimatedMosaicBytes(mosaicPlan_, ctProjectionNumSpin_->value(), mosaicFlatCount_->value());
-        if (storage.isValid() && storage.isReady() && storage.bytesAvailable() >= 0 &&
-            storage.bytesAvailable() < required)
-            throw std::runtime_error(QString("Insufficient storage: estimated %1 TiB, available %2 TiB. Reduce "
-                                             "extent/ROI or select a larger volume.")
-                                         .arg(required / std::pow(1024., 4), 0, 'f', 2)
-                                         .arg(storage.bytesAvailable() / std::pow(1024., 4), 0, 'f', 2)
-                                         .toStdString());
-        for (const QString name : {"R", "Y", "X0", "X90", "Z"})
+        const QString root = mosaicAcquisitionDirectory(ctSavePathEdit_->text());
+        const QStringList axes{"R", "X0", "X90", "Z", "Y"};
+        for (const QString& name : axes)
             if (!motorAxes_.contains(name) || !motorAxes_[name].hasPosition || motorAxes_[name].active)
-                throw std::runtime_error("All R/Y/X0/X90/Z positions must be known and idle.");
-        const QStringList axes{"X0", "X90", "Z"};
-        for (int j = 0; j < 3; ++j)
-            mosaicOrigin_[j] = motorAxes_[axes[j]].currentValue;
-        for (auto &t : mosaicPlan_.tiles)
-            for (int j = 0; j < 3; ++j)
-            {
-                double target = mosaicOrigin_[j] + t.motorOffset[j];
-                const auto &a = motorAxes_[axes[j]];
-                if (target < a.softMin || target > a.softMax)
-                    throw std::runtime_error(QString("Tile %1 exceeds %2 travel; recenter the sample or reduce extent.")
-                                                 .arg(t.id)
-                                                 .arg(axes[j])
-                                                 .toStdString());
-            }
-        auto &r = motorAxes_["R"];
-        if (ctBeginningAngleSpin_->value() < r.softMin || ctBeginningAngleSpin_->value() + 180 > r.softMax)
-            throw std::runtime_error("R scan range exceeds limits.");
-        auto &y = motorAxes_["Y"];
-        mosaicOriginY_ = y.currentValue;
-        double flat = y.currentValue + mosaicFlatMove_->value();
-        if (mosaicFlatCount_->value() > 0 && (flat < y.softMin || flat > y.softMax || mosaicFlatMove_->value() == 0))
-            throw std::runtime_error("Configure a non-zero, in-range flat Y movement.");
-        mosaicSnapshot_ = configFromUi();
-        mosaicSnapshot_.io.saveDepth = SaveDepth::Bit32;
-        mosaicSnapshot_.io.saveFormat = "tiff";
-        if (mosaicFlatCount_->value() <= 0)
-            throw std::runtime_error("Mosaic requires at least one flat-field frame per tile.");
-        mosaicSnapshot_.io.correctionMode = CorrectionMode::Flat;
-        mosaicSnapshot_.phase.pixelSizeUm = float(mosaicPlan_.config.pixelUm);
-        if (mosaicSnapshot_.io.reconMethod == ReconMethod::RealTimeFBP)
-            mosaicSnapshot_.io.reconMethod = ReconMethod::OfflineFBP;
-        mosaicSnapshot_.ctAcquisitionUi.stepFlatGap = 0;
-        mosaicSnapshot_.ctAcquisitionUi.stepFlatNum = mosaicFlatCount_->value();
-        mosaicSnapshot_.ctAcquisitionUi.stepFlatMoveUm = mosaicFlatMove_->value();
-        mosaicTileRecords_.clear();
-        for (auto &t : mosaicPlan_.tiles)
-            mosaicTileRecords_.append(t.toJson());
-        mosaicRecord_ = mosaicPlan_.toJson();
-        mosaicRecord_["CREATED_AT"] = QDateTime::currentDateTime().toString(Qt::ISODateWithMs);
-        mosaicRecord_["SOFTWARE_VERSION"] = QStringLiteral(CT_STREAM_VERSION);
-        mosaicRecord_["CALIBRATED_RECON_METHOD"] = toString(mosaicSnapshot_.io.reconMethod);
-        mosaicRecord_["ORIGIN_CONTROLLER_UM"] = QJsonArray{mosaicOrigin_[0], mosaicOrigin_[1], mosaicOrigin_[2]};
-        if (!QDir().mkpath(mosaicRoot_))
-            throw std::runtime_error("Cannot create mosaic directory.");
-        mosaicAutoFusionManifest_ = QDir(mosaicRoot_).filePath("mosaic_manifest.json");
-        mosaicAutoFusionOutput_ = "MosaicRecon";
-        mosaicAutoFusionTileRecon_ = "Recon";
-        mosaicAutoFusionRegistration_.clear();
-        mosaicRunning_ = true;
-        ++mosaicGeneration_;
-        mosaicIndex_ = 0;
-        mosaicPositionStage_ = 0;
+                throw std::runtime_error("R/X0/X90/Z/Y positions must be known and idle.");
+        const int total = mosaicPreviewX0Count_->value() * mosaicPreviewZCount_->value()
+                        + mosaicPreviewX90Count_->value() * mosaicPreviewZCount_->value();
+        if (total <= 0 || total > 10000) throw std::runtime_error("Preview grid is invalid.");
+        auto check = [&](const QString& axis, double start, double step, int count) {
+            const auto& a = motorAxes_[axis];
+            const double end = start + (count - 1) * step;
+            if (start < a.softMin || start > a.softMax || end < a.softMin || end > a.softMax)
+                throw std::runtime_error(QString("%1 preview range exceeds travel limits.").arg(axis).toStdString());
+        };
+        check("X0", mosaicPreviewX0Start_->value(), mosaicPreviewX0Step_->value(), mosaicPreviewX0Count_->value());
+        check("X90", mosaicPreviewX90Start_->value(), mosaicPreviewX90Step_->value(), mosaicPreviewX90Count_->value());
+        check("Z", mosaicPreviewZStart_->value(), mosaicPreviewZStep_->value(), mosaicPreviewZCount_->value());
+        const auto& r = motorAxes_["R"];
+        const double begin = ctBeginningAngleSpin_->value();
+        if (mosaicPixelSpin_->value() <= 0) throw std::runtime_error("Set Mosaic pixel size before preview acquisition.");
+        if (begin < r.softMin || begin + 90 > r.softMax) throw std::runtime_error("Preview R range exceeds limits.");
+        const double flatMove=mosaicFormalFlatMove_->value(), yStart=motorAxes_["Y"].currentValue;
+        if(!std::isfinite(flatMove)||std::abs(flatMove)<1e-9)throw std::runtime_error("Preview Shared Y flat move must be non-zero.");
+        check("Y",yStart,flatMove,2);
+        if (!QDir().mkpath(root)) throw std::runtime_error("Cannot create Mosaic preview directory.");
+        if (!QDir().mkpath(QDir(root).filePath("R0")) || !QDir().mkpath(QDir(root).filePath("R90")))
+            throw std::runtime_error("Cannot create Mosaic preview phase directories.");
+        mosaicRoot_ = root;
+        mosaicPreviewOriginX0_ = mosaicPreviewX0Start_->value();
+        mosaicPreviewOriginX90_ = mosaicPreviewX90Start_->value();
+        mosaicPreviewOriginZ_ = mosaicPreviewZStart_->value();
+        mosaicPreviewReturnStage_ = -1; mosaicPreviewInitStage_ = 0; mosaicPreviewFlatStage_ = 0; mosaicPreviewCapturePending_ = false;
+        mosaicPreviewImageWidth_=0; mosaicPreviewImageHeight_=0;
+        projectionMaps_ = {};
+        ++projectionStitchGeneration_; projectionStitchCancel_.store(true);
+        projectionStitchPending_ = false; projectionStitchSave_ = false;
+        mosaicPreviewTiles_.clear(); mosaicPreviewIndex_ = 0; mosaicPreviewPhase_ = 0;
+        mosaicPreviewXIndex_ = 0; mosaicPreviewZIndex_ = 0; mosaicPositionStage_ = 0;
+        mosaicFormalMode_ = false; mosaicPreviewMode_ = true; mosaicRunning_ = true; ++mosaicGeneration_;
         mosaicRestoreLive_ = cameraLiveRunning_;
-        if (cameraLiveRunning_)
-            stopCameraLivePreview(false);
-        writeMosaicManifest(false);
-        if (!mosaicRunning_)
-            return;
-        writeCtRecoveryState("RUNNING", "Mosaic positioning started.");
-        mosaicManifestEdit_->setText(QDir(mosaicRoot_).filePath("mosaic_manifest.json"));
+        if (cameraLiveRunning_) stopCameraLivePreview(false);
+        mosaicPreviewRecord_ = QJsonObject{{"TYPE", "CT_STREAM_MOSAIC_PREVIEW"}, {"VERSION", 2},
+            {"Y_START_UM",yStart},{"FLAT_MOVE_UM",flatMove},{"FLATS",QJsonObject{}},
+            {"EXPOSURE_VALUE",cameraExposureSpin_->value()},{"EXPOSURE_UNIT",cameraExposureUnitCombo_->currentText()},
+            {"ROI_X",cameraRoiXSpin_->value()},{"ROI_Y",cameraRoiYSpin_->value()},
+            {"SOFTWARE_VERSION", QStringLiteral(CT_STREAM_VERSION)}, {"BEGINNING_ANGLE_DEG", begin},
+            {"PIXEL_UM", mosaicPixelSpin_->value()}, {"RETURN_TO_START", "pending"},
+            {"IMAGE_WIDTH", cameraRoiWidthSpin_->value()}, {"IMAGE_HEIGHT", cameraRoiHeightSpin_->value()},
+            {"X0_START_UM", mosaicPreviewOriginX0_}, {"X0_STEP_UM", mosaicPreviewX0Step_->value()}, {"X0_COUNT", mosaicPreviewX0Count_->value()},
+            {"X90_START_UM", mosaicPreviewOriginX90_}, {"X90_STEP_UM", mosaicPreviewX90Step_->value()}, {"X90_COUNT", mosaicPreviewX90Count_->value()},
+            {"Z_START_UM", mosaicPreviewOriginZ_}, {"Z_STEP_UM", mosaicPreviewZStep_->value()}, {"Z_COUNT", mosaicPreviewZCount_->value()},
+            {"COMPLETED", false}};
+        if (!writeMosaicPreviewManifest(false)) return;
+        writeCtRecoveryState("RUNNING", "Mosaic preview positioning started.");
         setMosaicLocked(true);
-        appendLog(
-            QString("Mosaic starting: %1 tiles, local step CT, float32 reconstruction.").arg(mosaicPlan_.tiles.size()));
-        advanceMosaicPositioning();
+        ctStatusLabel_->setText(QString("Mosaic preview 0/%1").arg(total));
+        appendLog(QString("Mosaic projection preview started: %1 positions (R=0 and R=90), one TIFF per position plus one flat per direction.").arg(total));
+        advanceMosaicPreview();
     }
-    catch (const std::exception &e)
-    {
-        if (mosaicRunning_)
-            abortMosaic(QString::fromUtf8(e.what()));
-        else
-            appendLog("Mosaic start failed: " + QString::fromUtf8(e.what()));
-    }
+    catch (const std::exception& e) { appendLog("Mosaic preview start failed: " + QString::fromUtf8(e.what())); }
 }
-void MainWindow::writeMosaicManifest(bool completed, const QString &error)
+
+void MainWindow::startMosaicFormalAcquisition()
 {
-    QJsonArray a;
-    for (auto &t : mosaicTileRecords_)
-        a.append(t);
-    mosaicRecord_["TILES"] = a;
-    mosaicRecord_["COMPLETED"] = completed;
-    mosaicRecord_["ERROR"] = error;
-    if (!atomicJson(QDir(mosaicRoot_).filePath("mosaic_manifest.json"), mosaicRecord_))
-    {
-        appendLog("Mosaic manifest write failed; stopping acquisition.");
-        mosaicRunning_ = false;
-        mosaicAutoFusionManifest_.clear();
-        ++mosaicGeneration_;
-        mosaicPendingAxis_.clear();
-        writeCtRecoveryState("STOPPING", "Mosaic manifest write failed.");
-        if (ctRunning_)
-            stopCtAcquisition();
-        ctHardwareStopPending_ = true;
-        ctRecoveryPending_ = true;
-        ctRecoveryConfirmed_ = false;
-        if (kohzuController_)
-            QMetaObject::invokeMethod(kohzuController_, "recoverAfterInterruptedSession", Qt::QueuedConnection);
-        setMosaicLocked(true);
-    }
+    if (mosaicRunning_ || ctRunning_ || timingCalibrationRunning_ || controller_.isBusy())
+    { appendLog("Finish active work before starting formal Mosaic CT."); return; }
+    try {
+        if (!motorConnected_ || !cameraWorker_ || !ctWriter_ || ctHardwareStopPending_ || (ctRecoveryPending_ && !ctRecoveryConfirmed_))
+            throw std::runtime_error("Hardware is not ready or recovery is pending.");
+        const QString root = mosaicAcquisitionDirectory(ctSavePathEdit_->text());
+        for (const QString& axis : {QString("R"), QString("X0"), QString("X90"), QString("Z"), QString("Y")})
+            if (!motorAxes_.contains(axis) || !motorAxes_[axis].hasPosition || motorAxes_[axis].active)
+                throw std::runtime_error("R/X0/X90/Z/Y positions must be known and idle.");
+        const int nx0 = mosaicPreviewX0Count_->value(), nx90 = mosaicPreviewX90Count_->value(), nz = mosaicPreviewZCount_->value();
+        mosaicFormalTotalTiles_ = nx0 * nx90 * nz;
+        if (mosaicFormalTotalTiles_ <= 0 || mosaicFormalTotalTiles_ > 10000) throw std::runtime_error("Formal Mosaic grid is invalid.");
+        auto check = [&](const QString& axis, double start, double step, int count) {
+            const auto& a = motorAxes_[axis]; const double end = start + (count - 1) * step;
+            if (start < a.softMin || start > a.softMax || end < a.softMin || end > a.softMax)
+                throw std::runtime_error(QString("%1 formal Mosaic range exceeds travel limits.").arg(axis).toStdString());
+        };
+        check("X0", mosaicPreviewX0Start_->value(), mosaicPreviewX0Step_->value(), nx0);
+        check("X90", mosaicPreviewX90Start_->value(), mosaicPreviewX90Step_->value(), nx90);
+        check("Z", mosaicPreviewZStart_->value(), mosaicPreviewZStep_->value(), nz);
+        const bool fly = mosaicFormalScanMode_->currentIndex() == 1;
+        const int flatCount = fly ? mosaicFormalFlyFlatCount_->value() : mosaicFormalFlatCount_->value();
+        ctProjectionNumSpin_->setValue(mosaicFormalProjectionCount_->value());
+        updateCtFlyDerivedParams();
+        if (fly && (!(timingCalibrationValid_ && timingCalibrationMatchesCurrentUi())
+            || ctFlyDerivedSpeedDegPerSec_ <= 0.0 || ctFlyDerivedScanTimeS_ <= 0.0
+            || ctFlyDerivedLeadAngleDeg_ >= 90.0))
+            throw std::runtime_error("Fly Mosaic requires valid Timing calibration for the current exposure/ROI.");
+        const auto& r = motorAxes_["R"]; const double logical = ctBeginningAngleSpin_->value();
+        if (fly && (!r.speedSpin || ctFlyDerivedSpeedDegPerSec_ > r.speedSpin->value()
+            || logical - ctFlyDerivedLeadAngleDeg_ < r.softMin
+            || logical + 180.0 + ctFlyDerivedLeadAngleDeg_ > r.softMax))
+            throw std::runtime_error("Fly Mosaic speed or lead/sweep range exceeds R limits.");
+        const auto& y = motorAxes_["Y"];
+        if (flatCount > 0 && (y.currentValue + mosaicFormalFlatMove_->value() < y.softMin
+            || y.currentValue + mosaicFormalFlatMove_->value() > y.softMax))
+            throw std::runtime_error("Mosaic flat Y move exceeds travel limits.");
+        if (logical < r.softMin || logical + 180 > r.softMax) throw std::runtime_error("Formal Mosaic R range exceeds limits.");
+        if (flatCount > 0 && std::abs(mosaicFormalFlatMove_->value()) < 1e-9)
+            throw std::runtime_error("Formal flat move must be non-zero when flats are enabled.");
+        if (!QDir().mkpath(root)) throw std::runtime_error("Cannot create formal Mosaic directory.");
+        mosaicSnapshot_ = configFromUi(); // Freeze reconstruction settings once for the whole acquisition.
+        mosaicRoot_ = root; mosaicFormalTiles_.clear(); mosaicFormalIndex_ = 0; mosaicFormalXIndex_ = 0; mosaicFormalX90Index_ = 0; mosaicFormalZIndex_ = 0; mosaicPositionStage_ = 0;
+        mosaicPreviewMode_ = false; mosaicFormalMode_ = true; mosaicRunning_ = true; ++mosaicGeneration_; mosaicRestoreLive_ = cameraLiveRunning_;
+        if (cameraLiveRunning_) stopCameraLivePreview(false);
+        mosaicFormalRecord_ = QJsonObject{{"TYPE", "CT_STREAM_MOSAIC_FORMAL"}, {"VERSION", 1}, {"SOFTWARE_VERSION", QStringLiteral(CT_STREAM_VERSION)}, {"COMPLETED", false}, {"BEGINNING_ANGLE_DEG", logical}, {"PROJECTION_COUNT", mosaicFormalProjectionCount_->value()}, {"X0_START_UM", mosaicPreviewX0Start_->value()}, {"X0_STEP_UM", mosaicPreviewX0Step_->value()}, {"X0_COUNT", nx0}, {"X90_START_UM", mosaicPreviewX90Start_->value()}, {"X90_STEP_UM", mosaicPreviewX90Step_->value()}, {"X90_COUNT", nx90}, {"Z_START_UM", mosaicPreviewZStart_->value()}, {"Z_STEP_UM", mosaicPreviewZStep_->value()}, {"Z_COUNT", nz}};
+        mosaicFormalRecord_["TYPE"] = "CT_STREAM_MOSAIC";
+        mosaicFormalRecord_["AUTO_RECONSTRUCTION"] = true;
+        mosaicFormalRecord_["SCAN_MODE"] = fly ? "FlyScan" : "StepAndShoot";
+        mosaicFormalRecord_["FLAT_GAP"] = fly ? 0 : mosaicFormalFlatGap_->value();
+        mosaicFormalRecord_["FLAT_COUNT"] = flatCount;
+        mosaicFormalRecord_["FLAT_MOVE_UM"] = mosaicFormalFlatMove_->value();
+        mosaicFormalRecord_["IMAGE_WIDTH"] = cameraRoiWidthSpin_->value();
+        mosaicFormalRecord_["IMAGE_HEIGHT"] = cameraRoiHeightSpin_->value();
+        mosaicFormalRecord_["ORIGIN_CONTROLLER_UM"] = QJsonArray{mosaicPreviewX0Start_->value(), mosaicPreviewX90Start_->value(), mosaicPreviewZStart_->value()};
+        mosaicFormalRecord_["CONFIG"] = mosaicConfigFromUi().toJson();
+        if (ctModeTabs_) ctModeTabs_->setCurrentIndex(4);
+        if (!writeMosaicPreviewManifest(false)) return;
+        writeCtRecoveryState("RUNNING", "Formal Mosaic CT positioning started."); setMosaicLocked(true);
+        appendLog(QString("Formal Mosaic CT started: %1 tiles (%2 X90 rows x %3 X0 columns x %4 Z layers), alternating R direction.").arg(mosaicFormalTotalTiles_).arg(nx90).arg(nx0).arg(nz));
+        advanceMosaicFormalPositioning();
+    } catch (const std::exception& e) { appendLog("Formal Mosaic start failed: " + QString::fromUtf8(e.what())); }
 }
-void MainWindow::advanceMosaicPositioning()
+
+void MainWindow::advanceMosaicFormalPositioning()
 {
-    if (!mosaicRunning_ || ctRunning_ || !mosaicPendingAxis_.isEmpty())
-        return;
-    if (mosaicIndex_ >= mosaicPlan_.tiles.size())
-    {
-        writeMosaicManifest(true);
-        if (!mosaicRunning_)
+    if (!mosaicRunning_ || !mosaicFormalMode_ || ctRunning_ || !mosaicPendingAxis_.isEmpty()) return;
+    const int nx0 = mosaicPreviewX0Count_->value(), nx90 = mosaicPreviewX90Count_->value(), nz = mosaicPreviewZCount_->value();
+    if (mosaicFormalZIndex_ >= nz) {
+        if (mosaicFormalTotalTiles_ <= 0 || mosaicFormalIndex_ != mosaicFormalTotalTiles_
+            || mosaicFormalTiles_.size() != mosaicFormalTotalTiles_) {
+            abortMosaic("Formal Mosaic tile count is incomplete; refusing success."); return;
+        }
+        for (const auto& tile : mosaicFormalTiles_)
+            if (!tile.value("COMPLETED").toBool()) { abortMosaic("Formal Mosaic has an incomplete tile."); return; }
+        if (!writeMosaicPreviewManifest(true)) return; mosaicFormalMode_ = false; mosaicRunning_ = false; ++mosaicGeneration_; writeCtRecoveryState("COMPLETED", "Formal Mosaic CT finished."); setMosaicLocked(false); ctModeTabs_->setCurrentIndex(4); ctSavePathEdit_->setText(mosaicRoot_); ctStatusLabel_->setText("Formal Mosaic CT complete"); appendLog(QString("Formal Mosaic CT complete: %1 tiles acquired.").arg(mosaicFormalTiles_.size())); if (mosaicRestoreLive_) toggleCameraLivePreview();
+        refreshReconQueue(); startNextQueuedReconstruction(); return;
+    }
+    const auto cell = mosaicSnakeCell(mosaicFormalXIndex_, mosaicFormalX90Index_, mosaicFormalZIndex_, nx0, nx90);
+    const int rowOrder = cell.iy, colOrder = cell.ix;
+    const int tileLinear = cell.number - 1;
+    if (mosaicPositionStage_ < 4) {
+        QString axis; double target = 0;
+        if (mosaicPositionStage_ == 0) { axis = "R"; mosaicFormalTileReverse_ = (mosaicFormalIndex_ & 1) != 0; target = ctBeginningAngleSpin_->value() + (mosaicFormalTileReverse_ ? 180.0 : 0.0); }
+        else if (mosaicPositionStage_ == 1) { axis = "Z"; target = mosaicPreviewZStart_->value() + mosaicFormalZIndex_ * mosaicPreviewZStep_->value(); }
+        else if (mosaicPositionStage_ == 2) { axis = "X90"; target = mosaicPreviewX90Start_->value() + rowOrder * mosaicPreviewX90Step_->value(); }
+        else { axis = "X0"; target = mosaicPreviewX0Start_->value() + colOrder * mosaicPreviewX0Step_->value(); }
+        auto& a = motorAxes_[axis]; ++mosaicPositionStage_; mosaicPendingAxis_ = axis; mosaicPendingLabel_ = QString("Mosaic formal tile %1 %2").arg(tileLinear + 1).arg(axis); mosaicMoveAccepted_ = false; mosaicMoveActiveSeen_ = false; mosaicVerifyingPosition_ = false; mosaicPendingTargetPulse_ = qint64(std::llround(target * a.pulsePerUnit));
+        if (qEnvironmentVariableIsSet("CT_UI_SMOKE") && qEnvironmentVariableIsSet("CT_MOSAIC_ACQUISITION_TEST")) {
+            a.currentValue = target;
+            const QString label = mosaicPendingLabel_ + " verify";
+            QTimer::singleShot(0, this, [this, label]() { emit kohzuController_->commandFinished(label, true, "simulated idle and position"); });
             return;
-        writeCtRecoveryState("COMPLETED", "Mosaic acquisition finished.");
-        mosaicRunning_ = false;
-        setMosaicLocked(false);
-        ctSavePathEdit_->setText(mosaicRoot_);
-        ctStatusLabel_->setText("Mosaic acquisition complete");
-        appendLog("All mosaic tiles acquired. Automatic fusion will start when all tile reconstructions finish.");
-        maybeStartMosaicFusion();
-        if (mosaicRestoreLive_)
-            toggleCameraLivePreview();
+        }
+        const int basePps = int(std::clamp<qint64>(std::llround(a.baseSpeedSpin->value() * a.pulsePerUnit), 1, 2500000)); const int topPps = int(std::max<qint64>(2 * basePps, std::clamp<qint64>(std::llround(a.speedSpin->value() * a.pulsePerUnit), 2, 5000000))); const int acc = int(std::clamp<qint64>(std::llround(a.accelSpin->value() * 100), 1, 10000));
+        if (std::abs(target - a.currentValue) < 0.5 / a.pulsePerUnit) { mosaicVerifyingPosition_ = true; QMetaObject::invokeMethod(kohzuController_, "verifyAxisPosition", Qt::QueuedConnection, Q_ARG(int, a.axis), Q_ARG(qint64, mosaicPendingTargetPulse_), Q_ARG(qint64, 1), Q_ARG(QString, mosaicPendingLabel_ + " verify")); } else QMetaObject::invokeMethod(kohzuController_, "configureSpeedTableAndMoveAbsolute", Qt::QueuedConnection, Q_ARG(int, a.axis), Q_ARG(qint64, mosaicPendingTargetPulse_), Q_ARG(int, 8), Q_ARG(int, basePps), Q_ARG(int, topPps), Q_ARG(int, acc), Q_ARG(int, acc), Q_ARG(int, 2), Q_ARG(QString, mosaicPendingLabel_ + " speed"), Q_ARG(QString, mosaicPendingLabel_));
         return;
     }
-    const QStringList axes{"R", "X0", "X90", "Z", "Y"};
-    if (mosaicPositionStage_ < 5)
-    {
-        QString name = axes[mosaicPositionStage_];
-        double target = mosaicPositionStage_ == 0
-                            ? mosaicSnapshot_.ctAcquisitionUi.beginningAngleDeg
-                            : (mosaicPositionStage_ == 4
-                                   ? mosaicOriginY_
-                                   : mosaicOrigin_[mosaicPositionStage_ - 1] +
-                                         mosaicPlan_.tiles[mosaicIndex_].motorOffset[mosaicPositionStage_ - 1]);
-        auto &a = motorAxes_[name];
+    const QString tileDir = QDir(mosaicRoot_).filePath(QString("Tile_%1").arg(tileLinear + 1, 4, 10, QLatin1Char('0'))); QDir().mkpath(tileDir); ctSavePathEdit_->setText(tileDir); ctProjectionNumSpin_->setValue(mosaicFormalProjectionCount_->value());
+    mosaicSnapshot_.ctAcquisitionUi.beginningAngleDeg = ctBeginningAngleSpin_->value();
+    mosaicSnapshot_.ctAcquisitionUi.projectionNum = mosaicFormalProjectionCount_->value();
+    mosaicSnapshot_.ctAcquisitionUi.stepFlatMoveUm = mosaicFormalRecord_.value("FLAT_MOVE_UM").toDouble();
+    mosaicSnapshot_.ctAcquisitionUi.stepFlatNum = mosaicFormalRecord_.value("FLAT_COUNT").toInt();
+    mosaicSnapshot_.ctAcquisitionUi.stepFlatGap = mosaicFormalRecord_.value("FLAT_GAP").toInt();
+    mosaicSnapshot_.phase.pixelSizeUm = mosaicFormalRecord_.value("CONFIG").toObject().value("PIXEL_UM").toDouble();
+    mosaicSnapshot_.io.correctionMode = CorrectionMode::Flat;
+    mosaicSnapshot_.io.reconMethod = ReconMethod::OfflineFBP;
+    mosaicSnapshot_.io.saveDepth = SaveDepth::Bit32;
+    mosaicSnapshot_.io.saveFormat = QStringLiteral("tiff");
+    // Every Mosaic tile must share the validated edge-treatment baseline;
+    // otherwise tile brightness and the registration core are not comparable.
+    mosaicSnapshot_.preprocess.edgeExtendPx = 256;
+    mosaicSnapshot_.preprocess.taperWidth = 0;
+    QJsonObject tile{{"INDEX", tileLinear + 1}, {"IX", colOrder}, {"IY", rowOrder}, {"IZ", mosaicFormalZIndex_}, {"R_DIRECTION", mosaicFormalTileReverse_ ? "reverse" : "forward"}, {"MOTOR_START_ANGLE_DEG", ctBeginningAngleSpin_->value() + (mosaicFormalTileReverse_ ? 180.0 : 0.0)}, {"LOGICAL_BEGINNING_ANGLE_DEG", ctBeginningAngleSpin_->value()}, {"X0_UM", motorAxes_["X0"].currentValue}, {"X90_UM", motorAxes_["X90"].currentValue}, {"Z_UM", motorAxes_["Z"].currentValue}, {"DIRECTORY", QFileInfo(tileDir).fileName()}, {"ACTUAL_CONTROLLER_UM", QJsonObject{{"X0", motorAxes_["X0"].currentValue}, {"X90", motorAxes_["X90"].currentValue}, {"Z", motorAxes_["Z"].currentValue}}}}; mosaicFormalTiles_.append(tile); if (!writeMosaicPreviewManifest(false)) return;
+    if (qEnvironmentVariableIsSet("CT_UI_SMOKE") && qEnvironmentVariableIsSet("CT_MOSAIC_ACQUISITION_TEST")) {
+        ctSettings_ = {};ctSettings_.savePath=tileDir;ctSettings_.reconConfig=mosaicSnapshot_;
+        ctSettings_.reconConfig.io.watchDir=tileDir;ctSettings_.reconConfig.io.saveDir=QDir(tileDir).filePath("Recon");
+        ctSettings_.reconConfig.geometry.volW=8;ctSettings_.reconConfig.geometry.volH=8;
+        ctSettings_.reconConfig.geometry.totalAngles=mosaicFormalProjectionCount_->value();
+        ctSettings_.reconConfig.geometry.corAuto=true;ctSettings_.reconConfig.geometry.corShift=0;
+        ctSettings_.reconConfig.geometry.angleOffsetDeg=ctBeginningAngleSpin_->value();
+        if(qEnvironmentVariable("CT_MOSAIC_TEST_FAILURE")=="queue_conflict"){
+            QDir().mkpath(ctSettings_.reconConfig.io.saveDir);QFile sentinel(QDir(ctSettings_.reconConfig.io.saveDir).filePath("existing.txt"));
+            if(sentinel.open(QIODevice::WriteOnly))sentinel.write("preserve");}
+        const int n = mosaicFormalProjectionCount_->value();
+        cv::Mat frame(8, 8, CV_16U, cv::Scalar(100));
+        for (int i=1; i<=n; ++i) writeImageFile(QDir(tileDir).filePath(QString("Tomo_%1.tif").arg(i,7,10,QLatin1Char('0'))), frame);
+        writeImageFile(QDir(tileDir).filePath("alignment180.tif"), frame);
+        const int gap = mosaicFormalRecord_.value("FLAT_GAP").toInt();
+        const int flatFrames = mosaicFormalRecord_.value("FLAT_COUNT").toInt() * (2 + (gap > 0 ? (n-1)/gap : 0));
+        for (int i=1; i<=flatFrames; ++i)
+            writeImageFile(QDir(tileDir).filePath(QString("Flat_%1.tif").arg(i,7,10,QLatin1Char('0'))), frame);
+        atomicJson(QDir(tileDir).filePath("scan_manifest.json"), {{"COMPLETED", true},
+            {"TIMING", QJsonObject{{"TOMO_COUNT_SAVED", n}}},
+            {"ACQUISITION", QJsonObject{{"IMAGE_WIDTH", 8}, {"IMAGE_HEIGHT", 8}}}});
+        if (qEnvironmentVariable("CT_MOSAIC_TEST_FAILURE") == "missing_flat")
+            QFile::remove(QDir(tileDir).filePath("Flat_0000003.tif"));
+        if (qEnvironmentVariable("CT_MOSAIC_TEST_FAILURE") == "missing_frame")
+            QFile::remove(QDir(tileDir).filePath("Tomo_0000008.tif"));
+        QTimer::singleShot(0, this, [this]() { finishMosaicFormalTile(true, "simulated camera/writer"); });
+        return;
+    }
+    mosaicLaunchingTile_ = true; startCtAcquisition(); mosaicLaunchingTile_ = false;
+    if (!ctRunning_) { abortMosaic("Formal Mosaic tile acquisition could not start."); return; } setMosaicLocked(true);
+}
+
+void MainWindow::finishMosaicFormalTile(bool ok, const QString& message)
+{
+    if (!mosaicFormalMode_) return; if (!ok) { abortMosaic(message); return; }
+    if (mosaicFormalTiles_.isEmpty()) { abortMosaic("Formal Mosaic tile record is missing."); return; }
+    const QString dir = QDir(mosaicRoot_).filePath(mosaicFormalTiles_.last().value("DIRECTORY").toString());
+    QFile scanFile(QDir(dir).filePath("scan_manifest.json"));
+    if (!scanFile.open(QIODevice::ReadOnly)) { abortMosaic("Tile scan manifest is missing."); return; }
+    const auto scan = QJsonDocument::fromJson(scanFile.readAll()).object();
+    const auto acq = scan.value("ACQUISITION").toObject();
+    const int count = mosaicFormalRecord_.value("PROJECTION_COUNT").toInt();
+    if (!scan.value("COMPLETED").toBool() || count <= 0
+        || scan.value("TIMING").toObject().value("TOMO_COUNT_SAVED").toInt() != count
+        || acq.value("IMAGE_WIDTH").toInt() != mosaicFormalRecord_.value("IMAGE_WIDTH").toInt()
+        || acq.value("IMAGE_HEIGHT").toInt() != mosaicFormalRecord_.value("IMAGE_HEIGHT").toInt()) {
+        abortMosaic("Tile scan is incomplete or dimensions do not match the plan."); return;
+    }
+    QStringList required;
+    for (int i=1; i<=count; ++i) required << QString("Tomo_%1.tif").arg(i,7,10,QLatin1Char('0'));
+    required << "alignment180.tif";
+    const int gap = mosaicFormalRecord_.value("FLAT_GAP").toInt();
+    const int expectedFlats = mosaicFormalRecord_.value("FLAT_COUNT").toInt()
+        * (2 + (gap > 0 ? (count - 1) / gap : 0));
+    for (int i=1; i<=expectedFlats; ++i)
+        required << QString("Flat_%1.tif").arg(i,7,10,QLatin1Char('0'));
+    for (const auto& name : required) {
+        QFileInfo file(QDir(dir).filePath(name));
+        if (!file.isFile() || file.size() <= 0) { abortMosaic("Missing/empty tile frame: " + file.filePath()); return; }
+    }
+    setMosaicLocked(true);
+    mosaicFormalTiles_.last()["COMPLETED"] = true;
+    // Persist verified capture completion before creating the reconstruction job.
+    if (!writeMosaicPreviewManifest(false)) return;
+    if (!enqueueCtReconJob()) { abortMosaic("Tile acquired, but reconstruction enqueue failed; saved projections retained."); return; }
+    if (qEnvironmentVariableIsSet("CT_UI_SMOKE") && qEnvironmentVariableIsSet("CT_MOSAIC_ACQUISITION_TEST")) {
+        mosaicFormalRecord_["TEST_ENQUEUED_COUNT"] = mosaicFormalRecord_.value("TEST_ENQUEUED_COUNT").toInt()+1;
+        if (!activeQueueJobPath_.isEmpty()) mosaicFormalRecord_["TEST_CAPTURE_PROGRESS_WITH_RECON"] = true;
+    }
+    ++mosaicFormalIndex_;
+    ++mosaicFormalXIndex_; if (mosaicFormalXIndex_ >= mosaicPreviewX0Count_->value()) { mosaicFormalXIndex_ = 0; ++mosaicFormalX90Index_; }
+    if (mosaicFormalX90Index_ >= mosaicPreviewX90Count_->value()) { mosaicFormalX90Index_ = 0; ++mosaicFormalZIndex_; }
+    mosaicPositionStage_ = 0; mosaicPendingAxis_.clear(); mosaicPendingLabel_.clear(); if (!writeMosaicPreviewManifest(false)) return;
+    const int generation = mosaicGeneration_;
+    QTimer::singleShot(300, this, [this, generation]() { if (generation == mosaicGeneration_) advanceMosaicFormalPositioning(); });
+}
+
+void MainWindow::advanceMosaicPreview()
+{
+    if (!mosaicRunning_ || !mosaicPreviewMode_ || ctRunning_ || mosaicPreviewCapturePending_ || !mosaicPendingAxis_.isEmpty()) return;
+    const int xCount = mosaicPreviewPhase_ == 0 ? mosaicPreviewX0Count_->value() : mosaicPreviewX90Count_->value();
+    const QString xAxis = mosaicPreviewPhase_ == 0 ? QStringLiteral("X0") : QStringLiteral("X90");
+    if (mosaicPreviewZIndex_ >= mosaicPreviewZCount_->value()) {
+        if (mosaicPreviewPhase_ == 0) { mosaicPreviewPhase_ = 1; mosaicPreviewInitStage_ = 0; mosaicPreviewFlatStage_ = 0; mosaicPreviewZIndex_ = 0; mosaicPreviewXIndex_ = 0; mosaicPositionStage_ = 0; advanceMosaicPreview(); return; }
+        if (mosaicPreviewReturnStage_ < 0) {
+            mosaicPreviewReturnStage_ = 0;
+            mosaicPreviewRecord_["CAPTURE_COMPLETED"] = true;
+            if (!writeMosaicPreviewManifest(false)) return;
+            requestProjectionStitch(QDir(mosaicRoot_).filePath("mosaic_preview_manifest.json"), true);
+        }
+        returnMosaicPreviewToStart();
+        return;
+    }
+    if (mosaicPreviewInitStage_ < 2) {
+        const QString axis = mosaicPreviewInitStage_++ == 0 ? "X0" : "X90";
+        moveMosaicPreviewAxis(axis, mosaicPreviewRecord_.value(axis + "_START_UM").toDouble(), "Mosaic preview initial " + axis);
+        return;
+    }
+    if (mosaicPositionStage_ < 3) {
+        QString axis; double target = 0;
+        if (mosaicPositionStage_ == 0) { axis = "R"; target = ctBeginningAngleSpin_->value() + (mosaicPreviewPhase_ ? 90.0 : 0.0); }
+        else if (mosaicPositionStage_ == 1) { axis = "Z"; target = mosaicPreviewZStart_->value() + mosaicPreviewZIndex_ * mosaicPreviewZStep_->value(); }
+        else {
+            int ix = (mosaicPreviewZIndex_ & 1) ? (xCount - 1 - mosaicPreviewXIndex_) : mosaicPreviewXIndex_;
+            target = (mosaicPreviewPhase_ == 0 ? mosaicPreviewX0Start_->value() : mosaicPreviewX90Start_->value()) + ix * (mosaicPreviewPhase_ == 0 ? mosaicPreviewX0Step_->value() : mosaicPreviewX90Step_->value()); axis = xAxis;
+        }
         ++mosaicPositionStage_;
-        mosaicPendingAxis_ = name;
-        mosaicPendingLabel_ = QString("Mosaic tile %1 %2").arg(mosaicIndex_ + 1).arg(name);
-        mosaicMoveAccepted_ = false;
-        mosaicMoveActiveSeen_ = false;
-        mosaicVerifyingPosition_ = false;
-        mosaicPendingTargetPulse_ = qint64(std::llround(target * a.pulsePerUnit));
-        if (std::abs(target - a.currentValue) < 0.5 / a.pulsePerUnit)
-        {
-            mosaicVerifyingPosition_ = true;
-            QMetaObject::invokeMethod(kohzuController_, "verifyAxisPosition", Qt::QueuedConnection, Q_ARG(int, a.axis),
-                                      Q_ARG(qint64, mosaicPendingTargetPulse_), Q_ARG(qint64, 1),
-                                      Q_ARG(QString, mosaicPendingLabel_ + " verify"));
-            return;
-        }
-        const int basePps =
-            int(std::clamp<qint64>(std::llround(a.baseSpeedSpin->value() * a.pulsePerUnit), 1, 2500000));
-        const int topPps = int(std::max<qint64>(
-            2 * basePps, std::clamp<qint64>(std::llround(a.speedSpin->value() * a.pulsePerUnit), 2, 5000000)));
-        int acc = int(std::clamp<qint64>(std::llround(a.accelSpin->value() * 100), 1, 10000));
-        QMetaObject::invokeMethod(kohzuController_, "configureSpeedTableAndMoveAbsolute", Qt::QueuedConnection,
-                                  Q_ARG(int, a.axis), Q_ARG(qint64, qint64(std::llround(target * a.pulsePerUnit))),
-                                  Q_ARG(int, 8), Q_ARG(int, basePps), Q_ARG(int, topPps), Q_ARG(int, acc),
-                                  Q_ARG(int, acc), Q_ARG(int, 2), Q_ARG(QString, mosaicPendingLabel_ + " speed"),
-                                  Q_ARG(QString, mosaicPendingLabel_));
-        int gen = mosaicGeneration_;
-        QString label = mosaicPendingLabel_;
-        QTimer::singleShot(180000, this, [this, gen, label]() {
-            if (mosaicRunning_ && gen == mosaicGeneration_ && label == mosaicPendingLabel_)
-                abortMosaic("Mosaic positioning timed out.");
-        });
+        moveMosaicPreviewAxis(axis, target, QString("Mosaic preview %1 %2").arg(mosaicPreviewIndex_ + 1).arg(axis));
         return;
     }
-    QJsonObject actual, target;
-    for (int j = 0; j < 3; ++j)
-    {
-        QString axis = axes[j + 1];
-        actual[axis] = motorAxes_[axis].currentValue;
-        target[axis] = mosaicOrigin_[j] + mosaicPlan_.tiles[mosaicIndex_].motorOffset[j];
-        if (std::abs(actual[axis].toDouble() - target[axis].toDouble()) >
-            std::max(1. / motorAxes_[axis].pulsePerUnit, 0.1))
-        {
-            abortMosaic("Mosaic position readback differs from target.");
-            return;
-        }
+    const QString phase=mosaicPreviewPhase_?"R90":"R0";
+    if(mosaicPreviewFlatStage_==0){
+        mosaicPreviewFlatStage_=1;
+        ctStatusLabel_->setText(phase+": moving Y out for flat");
+        moveMosaicPreviewAxis("Y",mosaicPreviewRecord_.value("Y_START_UM").toDouble()+mosaicPreviewRecord_.value("FLAT_MOVE_UM").toDouble(),"Mosaic preview flat Y out");return;
     }
-    mosaicTileRecords_[mosaicIndex_]["ACTUAL_CONTROLLER_UM"] = actual;
-    mosaicTileRecords_[mosaicIndex_]["TARGET_UM"] = target;
-    mosaicTileRecords_[mosaicIndex_]["R_DEG"] = motorAxes_["R"].currentValue;
-    mosaicTileRecords_[mosaicIndex_]["Y_UM"] = motorAxes_["Y"].currentValue;
-    mosaicTileRecords_[mosaicIndex_]["POSITION_SOURCE"] = "Kohzu pulse counter; not an independent encoder";
-    double dx = actual["X0"].toDouble() - mosaicOrigin_[0], dy = actual["X90"].toDouble() - mosaicOrigin_[1],
-           dz = actual["Z"].toDouble() - mosaicOrigin_[2];
-    const auto &calibration = mosaicPlan_.config;
-    double angle = calibration.motorToReconDeg * std::acos(-1.) / 180, cs = std::cos(angle), sn = std::sin(angle);
-    mosaicTileRecords_[mosaicIndex_]["VOXEL_ORIGIN"] =
-        QJsonArray{-(cs * dx - sn * calibration.x90Sign * dy) / calibration.pixelUm,
-                   -(sn * dx + cs * calibration.x90Sign * dy) / calibration.pixelUm,
-                   -calibration.zSign * dz / calibration.pixelUm};
-    writeMosaicManifest(false);
-    if (!mosaicRunning_)
-        return;
-    ctSavePathEdit_->setText(QDir(mosaicRoot_).filePath(mosaicPlan_.tiles[mosaicIndex_].directory));
-    ctStepFlatGapSpin_->setValue(0);
-    ctStepFlatMoveSpin_->setValue(mosaicSnapshot_.ctAcquisitionUi.stepFlatMoveUm);
-    ctStepFlatNumSpin_->setValue(mosaicSnapshot_.ctAcquisitionUi.stepFlatNum);
-    mosaicLaunchingTile_ = true;
-    startCtAcquisition();
-    mosaicLaunchingTile_ = false;
-    if (!ctRunning_)
-    {
-        abortMosaic("Tile acquisition could not start; inspect preceding error.");
-        return;
+    if(mosaicPreviewFlatStage_==1){
+        const QString relative=phase+"/Flat_0000001.tif";
+        QJsonObject flat{{"FILE",relative},{"COMPLETED",false},{"ANGLE_DEG",motorAxes_["R"].currentValue},
+            {"X0_UM",motorAxes_["X0"].currentValue},{"X90_UM",motorAxes_["X90"].currentValue},{"Z_UM",motorAxes_["Z"].currentValue},{"Y_UM",motorAxes_["Y"].currentValue}};
+        auto flats=mosaicPreviewRecord_.value("FLATS").toObject();flats[phase]=flat;mosaicPreviewRecord_["FLATS"]=flats;
+        if(!writeMosaicPreviewManifest(false))return;
+        mosaicPreviewFlatStage_=2;ctStatusLabel_->setText(phase+": flat exposure");
+        captureMosaicPreviewFrame(QDir(mosaicRoot_).filePath(relative));return;
     }
-    setMosaicLocked(true);
+    if(mosaicPreviewFlatStage_==2)return;
+    if(mosaicPreviewFlatStage_==3){
+        mosaicPreviewFlatStage_=4;ctStatusLabel_->setText(phase+": returning Y after flat");
+        moveMosaicPreviewAxis("Y",mosaicPreviewRecord_.value("Y_START_UM").toDouble(),"Mosaic preview flat Y back");return;
+    }
+    QJsonObject tile{{"INDEX", mosaicPreviewIndex_ + 1}, {"PHASE", mosaicPreviewPhase_ == 0 ? "R0" : "R90"}, {"ANGLE_DEG", ctBeginningAngleSpin_->value() + (mosaicPreviewPhase_ ? 90.0 : 0.0)}, {"R_UM", motorAxes_["R"].currentValue}, {"X0_UM", motorAxes_["X0"].currentValue}, {"X90_UM", motorAxes_["X90"].currentValue}, {"Z_UM", motorAxes_["Z"].currentValue}};
+    tile["FILE"] = QDir(mosaicRoot_).filePath(QString("%1/Preview_%2_%3.tiff").arg(mosaicPreviewPhase_ ? "R90" : "R0").arg(mosaicPreviewIndex_ + 1, 4, 10, QLatin1Char('0')).arg(mosaicPreviewPhase_ ? "X90" : "X0"));
+    tile["X_INDEX"] = (mosaicPreviewZIndex_ & 1) ? xCount - 1 - mosaicPreviewXIndex_ : mosaicPreviewXIndex_;
+    tile["Z_INDEX"] = mosaicPreviewZIndex_;
+    mosaicPreviewTiles_.append(tile); if (!writeMosaicPreviewManifest(false)) return;
+    ctStatusLabel_->setText(QString("Mosaic preview %1/%2: exposure").arg(mosaicPreviewIndex_ + 1).arg(mosaicPreviewX0Count_->value() * mosaicPreviewZCount_->value() + mosaicPreviewX90Count_->value() * mosaicPreviewZCount_->value()));
+    captureMosaicPreviewFrame(tile["FILE"].toString());
 }
-void MainWindow::finishMosaicTile(bool ok, const QString &message)
+
+void MainWindow::captureMosaicPreviewFrame(const QString& path)
 {
-    if (!mosaicRunning_)
-        return;
-    if (ok && (!actualCtImageSizeKnown_ || actualCtImageWidth_ != mosaicPlan_.width ||
-               actualCtImageHeight_ != mosaicPlan_.height))
-    {
-        abortMosaic("Camera dimensions differ from mosaic plan; recalibrate the plan for the actual ROI.");
+    mosaicPreviewCapturePending_=true;mosaicPreviewCapturePath_=path;
+    PvcamCaptureSettings settings; settings.frameCount = 1; settings.exposureValue = mosaicPreviewRecord_.value("EXPOSURE_VALUE").toDouble(); settings.exposureUnit = mosaicExposureUnitFromText(mosaicPreviewRecord_.value("EXPOSURE_UNIT").toString()); settings.roiX = mosaicPreviewRecord_.value("ROI_X").toInt(); settings.roiY = mosaicPreviewRecord_.value("ROI_Y").toInt(); settings.roiWidth = mosaicPreviewRecord_.value("IMAGE_WIDTH").toInt(); settings.roiHeight = mosaicPreviewRecord_.value("IMAGE_HEIGHT").toInt(); settings.saveRaw = true; settings.outputDir = QFileInfo(path).absolutePath(); settings.singleFramePath = path; settings.queueCapacity = 1; settings.previewIntervalMs = 0;
+    if(qEnvironmentVariableIsSet("CT_UI_SMOKE")&&qEnvironmentVariableIsSet("CT_PREVIEW_FLAT_TEST")){
+        auto trace=mosaicPreviewRecord_.value("TEST_TRACE").toArray();trace.append(QJsonObject{{"CAPTURE",QDir(mosaicRoot_).relativeFilePath(path)},{"Y",motorAxes_["Y"].currentValue},{"FLAT",mosaicPreviewFlatStage_==2}});mosaicPreviewRecord_["TEST_TRACE"]=trace;
+        const bool fail=qEnvironmentVariable("CT_PREVIEW_FLAT_TEST")=="capture_fail"&&mosaicPreviewFlatStage_==2;
+        bool ok=!fail&&writeImageFile(path,cv::Mat(settings.roiHeight,settings.roiWidth,CV_16U,cv::Scalar(mosaicPreviewFlatStage_==2?20000:10000)));
+        const int generation=mosaicGeneration_;
+        QTimer::singleShot(0,this,[this,ok,generation]{if(generation==mosaicGeneration_)finishMosaicPreviewCapture(ok,"simulated capture");});return;
+    }
+    QMetaObject::invokeMethod(cameraWorker_, "startCapture", Qt::QueuedConnection, Q_ARG(ct::PvcamCaptureSettings, settings));
+}
+
+void MainWindow::moveMosaicPreviewAxis(const QString& axis, double target, const QString& label)
+{
+    auto& a = motorAxes_[axis];
+    if (target < a.softMin || target > a.softMax) { abortMosaic("Preview target exceeds travel limits: " + axis); return; }
+    mosaicPendingAxis_ = axis; mosaicPendingLabel_ = label;
+    mosaicMoveAccepted_ = false; mosaicMoveActiveSeen_ = false; mosaicVerifyingPosition_ = false;
+    mosaicPendingTargetPulse_ = qint64(std::llround(target * a.pulsePerUnit));
+    const int base = int(std::clamp<qint64>(std::llround(a.baseSpeedSpin->value()*a.pulsePerUnit),1,2500000));
+    const int top = int(std::max<qint64>(2*base,std::clamp<qint64>(std::llround(a.speedSpin->value()*a.pulsePerUnit),2,5000000)));
+    const int acc = int(std::clamp<qint64>(std::llround(a.accelSpin->value()*100),1,10000));
+    if(qEnvironmentVariableIsSet("CT_UI_SMOKE")&&qEnvironmentVariableIsSet("CT_PREVIEW_FLAT_TEST")){
+        auto trace=mosaicPreviewRecord_.value("TEST_TRACE").toArray();trace.append(QJsonObject{{"AXIS",axis},{"TARGET",target},{"LABEL",label}});mosaicPreviewRecord_["TEST_TRACE"]=trace;
+        const auto test=qEnvironmentVariable("CT_PREVIEW_FLAT_TEST");
+        if(test=="stop_out"&&label=="Mosaic preview flat Y out"){abortMosaic("Simulated Stop during Y flat move");return;}
+        const bool ok=!(test=="return_fail"&&label=="Mosaic preview flat Y back");
+        if(ok)a.currentValue=target;mosaicVerifyingPosition_=true;
+        QTimer::singleShot(0,this,[this,label,ok]{emit kohzuController_->commandFinished(label+" verify",ok,ok?"simulated idle/position":"simulated Y return failure");});return;
+    }
+    if (qEnvironmentVariableIsSet("CT_UI_SMOKE") && qEnvironmentVariableIsSet("CT_PREVIEW_RETURN_TEST")) {
+        if (qEnvironmentVariable("CT_PREVIEW_RETURN_TEST") == "fail" && axis == "Z") { abortMosaic("Simulated return verification failure"); return; }
+        a.currentValue = target; mosaicVerifyingPosition_ = true;
+        QTimer::singleShot(0, this, [this,label] { emit kohzuController_->commandFinished(label + " verify", true, "simulated idle/position"); });
         return;
     }
-    mosaicTileRecords_[mosaicIndex_]["COMPLETED"] = ok;
-    mosaicTileRecords_[mosaicIndex_]["ERROR"] = ok ? QString() : message;
-    writeMosaicManifest(false, ok ? QString() : message);
-    if (!mosaicRunning_)
-        return;
-    if (!ok)
-    {
-        abortMosaic(message);
-        return;
+    if (std::abs(target-a.currentValue)<0.5/a.pulsePerUnit) {
+        mosaicVerifyingPosition_=true;
+        QMetaObject::invokeMethod(kohzuController_,"verifyAxisPosition",Qt::QueuedConnection,Q_ARG(int,a.axis),Q_ARG(qint64,mosaicPendingTargetPulse_),Q_ARG(qint64,1),Q_ARG(QString,label+" verify"));
+    } else QMetaObject::invokeMethod(kohzuController_,"configureSpeedTableAndMoveAbsolute",Qt::QueuedConnection,
+        Q_ARG(int,a.axis),Q_ARG(qint64,mosaicPendingTargetPulse_),Q_ARG(int,8),Q_ARG(int,base),Q_ARG(int,top),Q_ARG(int,acc),Q_ARG(int,acc),Q_ARG(int,2),Q_ARG(QString,label+" speed"),Q_ARG(QString,label));
+}
+void MainWindow::returnMosaicPreviewToStart()
+{
+    if (!mosaicRunning_ || !mosaicPreviewMode_ || !mosaicPendingAxis_.isEmpty()) return;
+    const QStringList axes{"X0", "X90", "Z", "R"};
+    if (mosaicPreviewReturnStage_ < axes.size()) {
+        const QString axis = axes[mosaicPreviewReturnStage_++];
+        const double target = mosaicPreviewRecord_.value(axis == "R" ? "BEGINNING_ANGLE_DEG" : axis + "_START_UM").toDouble();
+        ctStatusLabel_->setText("Preview complete; returning " + axis + " to start");
+        moveMosaicPreviewAxis(axis,target,"Mosaic preview return " + axis); return;
     }
-    ++mosaicIndex_;
-    mosaicPositionStage_ = 0;
-    setMosaicLocked(true);
-    int gen = mosaicGeneration_;
-    QTimer::singleShot(500, this, [this, gen]() {
-        if (mosaicRunning_ && gen == mosaicGeneration_)
-            advanceMosaicPositioning();
-    });
+    mosaicPreviewRecord_["RETURN_TO_START"] = "completed";
+    QJsonObject actual;for(const auto& axis:axes) actual[axis]=motorAxes_[axis].currentValue;
+    mosaicPreviewRecord_["RETURN_ACTUAL_POSITIONS"] = actual;
+    if (!writeMosaicPreviewManifest(true)) return;
+    mosaicPreviewMode_=false;mosaicRunning_=false;++mosaicGeneration_;
+    writeCtRecoveryState("COMPLETED","Mosaic preview finished and returned to UI start positions.");
+    setMosaicLocked(false);ctSavePathEdit_->setText(mosaicRoot_);ctStatusLabel_->setText("Preview complete; returned to start");
+    appendLog(QString("Mosaic projection preview complete: %1 positions saved; X0/X90/Z/R returned to start.").arg(mosaicPreviewTiles_.size()));
+    if (mosaicRestoreLive_) toggleCameraLivePreview();
+}
+
+void MainWindow::finishMosaicPreviewCapture(bool ok, const QString& message)
+{
+    if (!mosaicPreviewMode_ || !mosaicPreviewCapturePending_) return;
+    mosaicPreviewCapturePending_ = false;
+    if (!ok) { abortMosaic(QString("Mosaic preview exposure failed: %1").arg(message)); return; }
+    auto saved=readImageFile(mosaicPreviewCapturePath_);
+    if(saved.type()!=CV_16UC1||saved.cols!=mosaicPreviewRecord_.value("IMAGE_WIDTH").toInt()||saved.rows!=mosaicPreviewRecord_.value("IMAGE_HEIGHT").toInt()){
+        abortMosaic("Preview TIFF was not saved correctly or dimensions differ from requested ROI: "+mosaicPreviewCapturePath_);return;
+    }
+    if(mosaicPreviewFlatStage_==2){
+        double low=0,high=0;cv::minMaxLoc(saved,&low,&high);
+        if(low<=0||high>=65535){abortMosaic("Preview flat contains zero/saturated pixels; check illumination/exposure.");return;}
+        const QString phase=mosaicPreviewPhase_?"R90":"R0";
+        auto flats=mosaicPreviewRecord_.value("FLATS").toObject();auto flat=flats.value(phase).toObject();
+        flat["COMPLETED"]=true;flat["IMAGE_WIDTH"]=saved.cols;flat["IMAGE_HEIGHT"]=saved.rows;flats[phase]=flat;mosaicPreviewRecord_["FLATS"]=flats;
+        mosaicPreviewFlatStage_=3;if(!writeMosaicPreviewManifest(false))return;
+        advanceMosaicPreview();return;
+    }
+    mosaicPreviewTiles_.last()["COMPLETED"] = true; ++mosaicPreviewIndex_; ++mosaicPreviewXIndex_;
+    const int xCount = mosaicPreviewPhase_ == 0 ? mosaicPreviewX0Count_->value() : mosaicPreviewX90Count_->value();
+    if (mosaicPreviewXIndex_ >= xCount) { mosaicPreviewXIndex_ = 0; ++mosaicPreviewZIndex_; }
+    mosaicPositionStage_ = 0; mosaicPendingAxis_.clear(); mosaicPendingLabel_.clear(); if (!writeMosaicPreviewManifest(false)) return;
+    requestProjectionStitch(QDir(mosaicRoot_).filePath("mosaic_preview_manifest.json"), false);
+    const int generation = mosaicGeneration_;
+    QTimer::singleShot(300, this, [this,generation] { if (generation == mosaicGeneration_) advanceMosaicPreview(); });
+}
+
+bool MainWindow::writeMosaicPreviewManifest(bool completed, const QString& error)
+{
+    QJsonObject& record = mosaicFormalMode_ ? mosaicFormalRecord_ : mosaicPreviewRecord_;
+    const auto& tileList = mosaicFormalMode_ ? mosaicFormalTiles_ : mosaicPreviewTiles_;
+    record["COMPLETED"] = completed; record["ERROR"] = error;
+    QJsonArray tiles; for (const auto& t : tileList) tiles.append(t); record["TILES"] = tiles;
+    if (atomicJson(QDir(mosaicRoot_).filePath(mosaicFormalMode_ ? "mosaic_manifest.json" : "mosaic_preview_manifest.json"), record)) return true;
+    appendLog("Cannot commit Mosaic manifest; acquisition cannot continue.");
+    static thread_local bool handlingFailure = false;
+    if (!handlingFailure) { handlingFailure = true; abortMosaic("Mosaic manifest write failed."); handlingFailure = false; }
+    return false;
 }
 void MainWindow::abortMosaic(const QString &message)
 {
     if (!mosaicRunning_)
         return;
-    mosaicAutoFusionManifest_.clear();
-    writeMosaicManifest(false, message);
+    if (mosaicPreviewMode_ && mosaicPreviewReturnStage_ >= 0) mosaicPreviewRecord_["RETURN_TO_START"] = "failed_or_stopped";
+    writeMosaicPreviewManifest(false, message);
+    mosaicFormalMode_ = false;
+    mosaicPreviewMode_ = false;
+    mosaicPreviewCapturePending_ = false;
+    if (cameraWorker_) QMetaObject::invokeMethod(cameraWorker_, "stopCapture", Qt::DirectConnection);
     mosaicRunning_ = false;
     ++mosaicGeneration_;
     mosaicPendingAxis_.clear();
@@ -545,221 +659,117 @@ void MainWindow::abortMosaic(const QString &message)
     ctSavePathEdit_->setText(mosaicRoot_);
     appendLog("Mosaic stopped: " + message);
 }
-void MainWindow::launchMosaicStitch(bool synthetic)
+void MainWindow::runMosaicAcquisitionSmoke()
 {
-    if (mosaicRunning_ || ctRunning_ || controller_.isBusy() ||
-        (mosaicProcess_ && mosaicProcess_->state() != QProcess::NotRunning))
-    {
-        appendLog("Finish current acquisition/reconstruction before mosaic processing.");
-        return;
+    if (!qEnvironmentVariableIsSet("CT_UI_SMOKE") || !qEnvironmentVariableIsSet("CT_MOSAIC_ACQUISITION_TEST")) return;
+    const QString root = qEnvironmentVariable("CT_MOSAIC_ACQUISITION_TEST");
+    mosaicRoot_ = root;
+    mosaicPreviewX0Count_->setValue(2); mosaicPreviewX90Count_->setValue(2); mosaicPreviewZCount_->setValue(qEnvironmentVariable("CT_MOSAIC_TEST_Z")=="1"?1:2);
+    const bool flyTest = qEnvironmentVariable("CT_MOSAIC_TEST_MODE") == "fly";
+    mosaicFormalScanMode_->setCurrentIndex(flyTest ? 1 : 0);
+    if (mosaicFormalFlatGap_->isHidden() != flyTest || mosaicFormalFlyFlatCount_->isHidden() == flyTest) {
+        QCoreApplication::exit(11); return;
     }
-    QString exe = QDir(QCoreApplication::applicationDirPath()).filePath("ct_mosaic.exe");
-    if (!QFileInfo::exists(exe))
-    {
-        appendLog("ct_mosaic.exe is missing.");
-        return;
+    mosaicFormalProjectionCount_->setValue(8); mosaicFormalFlatCount_->setValue(2);
+    mosaicFormalFlatGap_->setValue(3); mosaicFormalFlyFlatCount_->setValue(3);
+    if (auto* scroll = findChild<QScrollArea*>("mosaicPage")) {
+        scroll->ensureWidgetVisible(mosaicFormalFlyFlatCount_->isHidden()
+            ? static_cast<QWidget*>(mosaicFormalFlatCount_) : static_cast<QWidget*>(mosaicFormalFlyFlatCount_));
+        scroll->grab().save(QDir(root).filePath("formal_controls.png"));
     }
-    QStringList args;
-    if (synthetic)
-    {
-        QString root = QFileDialog::getExistingDirectory(this, "Select parent directory for synthetic test");
-        if (root.isEmpty())
-            return;
-        args << "--self-test"
-             << QDir(root).filePath("mosaic_test_" + QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss_zzz"));
-    }
-    else
-    {
-        QString name = mosaicOutputName_->text().trimmed();
-        if (name.isEmpty() || name == "." || name == ".." || name.contains('/') || name.contains('\\'))
-        {
-            appendLog("Choose a new output folder name inside the mosaic sample.");
-            return;
+    alphaSpin_->setValue(37);energySpin_->setValue(15.1);distanceSpin_->setValue(0.12);
+    mosaicSnapshot_=configFromUi();
+    alphaSpin_->setValue(93);energySpin_->setValue(18.54);distanceSpin_->setValue(0.05); // Later UI edits must not change frozen jobs.
+    cameraWarmOpenComplete_=true;cameraWarmOpenCompletedMs_=0;
+    reconQueuePaths_.clear();
+    mosaicFormalTotalTiles_ = 4*mosaicPreviewZCount_->value(); mosaicFormalIndex_ = 0; mosaicFormalXIndex_ = 0;
+    mosaicFormalX90Index_ = 0; mosaicFormalZIndex_ = 0; mosaicPositionStage_ = 0;
+    mosaicFormalMode_ = true; mosaicPreviewMode_ = false; mosaicRunning_ = true; ++mosaicGeneration_;
+    mosaicFormalRecord_ = {{"TYPE", "CT_STREAM_MOSAIC"}, {"IMAGE_WIDTH", 8}, {"IMAGE_HEIGHT", 8},
+        {"PROJECTION_COUNT", 8}, {"CONFIG", mosaicConfigFromUi().toJson()}, {"AUTO_RECONSTRUCTION", true},
+        {"ORIGIN_CONTROLLER_UM", QJsonArray{mosaicPreviewX0Start_->value(), mosaicPreviewX90Start_->value(), mosaicPreviewZStart_->value()}}};
+    mosaicFormalRecord_["SCAN_MODE"] = flyTest ? "FlyScan" : "StepAndShoot";
+    mosaicFormalRecord_["FLAT_GAP"] = flyTest ? 0 : 3;
+    mosaicFormalRecord_["FLAT_COUNT"] = flyTest ? 3 : 2;
+    mosaicFormalRecord_["FLAT_MOVE_UM"] = 10000;
+    if (qEnvironmentVariable("CT_MOSAIC_TEST_FAILURE") == "empty_completion") mosaicFormalZIndex_ = mosaicPreviewZCount_->value();
+    advanceMosaicFormalPositioning();
+    auto* poll = new QTimer(this);
+    connect(poll, &QTimer::timeout, this, [this, poll, root]() {
+        if (mosaicRunning_ || !activeQueueJobPath_.isEmpty() || !reconQueuePaths_.isEmpty()) return;
+        poll->stop();
+        const int expected[8][3] = {{0,0,0},{1,0,0},{1,1,0},{0,1,0},{0,1,1},{1,1,1},{1,0,1},{0,0,1}};
+        const int total=mosaicFormalTotalTiles_;
+        bool ok = mosaicFormalIndex_ == total && mosaicFormalTiles_.size() == total && mosaicFormalRecord_.value("COMPLETED").toBool()
+            && mosaicFormalRecord_.value("TEST_RECON_STARTED").toArray().size()==total
+            && mosaicFormalRecord_.value("TEST_RECON_FINISHED").toArray().size()==total
+            && mosaicFormalRecord_.value("TEST_CAPTURE_PROGRESS_WITH_RECON").toBool()
+            && mosaicFormalRecord_.value("TEST_RECON_STARTED").toArray().first().toObject().value("ACQUIRING").toBool()
+            && mosaicFormalRecord_.value("TEST_RECON_STARTED").toArray().first().toObject().value("CAPTURED").toInt()<total
+            && mosaicFormalRecord_.value("TEST_ENQUEUED_COUNT").toInt()==total;
+        for (int i=0; ok && i<total; ++i) {
+            const auto t = mosaicFormalTiles_[i];
+            ok = t.value("IX").toInt() == expected[i][0] && t.value("IY").toInt() == expected[i][1]
+                && t.value("IZ").toInt() == expected[i][2] && t.value("COMPLETED").toBool()
+                && t.value("R_DIRECTION").toString() == (i%2 ? "reverse" : "forward");
+            const QString tileDir=QDir(root).filePath(t.value("DIRECTORY").toString());
+            const QString jobPath=QDir(tileDir).filePath("Recon/reconstruction.json");
+            ok=ok&&mosaicFormalRecord_.value("TEST_RECON_STARTED").toArray()[i].toObject().value("PATH").toString()==jobPath
+                &&mosaicFormalRecord_.value("TEST_RECON_FINISHED").toArray()[i].toString()==jobPath;
+            QFile jobFile(jobPath);if(!jobFile.open(QIODevice::ReadOnly)){ok=false;break;}
+            const auto job=QJsonDocument::fromJson(jobFile.readAll()).object();
+            const auto settings=job.value("SETTINGS").toObject();const auto phase=settings.value("PHASE").toObject();
+            ok=ok&&job.value("PROJECTION_DIR").toString()==tileDir&&job.value("OUTPUT_DIR").toString()==QDir(tileDir).filePath("Recon")
+                &&settings.value("GEOMETRY").toObject().value("COR_AUTO").toBool()
+                &&settings.value("IO").toObject().value("SAVE_DEPTH").toString()==toString(SaveDepth::Bit32)
+                &&job.value("STATUS").toString()==((qEnvironmentVariableIsSet("CT_MOSAIC_TEST_RECON_FAIL")&&i==0)?"failed":"done")&&phase.value("ALPHA_RATIO").toDouble()==37
+                &&std::abs(phase.value("ENERGY_KEV").toDouble()-15.1)<1e-5&&std::abs(phase.value("DISTANCE_M").toDouble()-0.12)<1e-5;
+            try { mosaicVoxelOrigin(mosaicFormalRecord_, t, mosaicConfigFromUi()); } catch (...) { ok=false; }
         }
-        QString manifest = mosaicManifestEdit_->text();
-        args << "--stitch" << manifest << QDir(QFileInfo(manifest).absolutePath()).filePath(name)
-             << mosaicTileReconName_->text();
-        if (!mosaicRegistration_->text().isEmpty())
-            args << mosaicRegistration_->text();
-    }
-    if (mosaicProcess_)
-        mosaicProcess_->deleteLater();
-    mosaicProcess_ = new QProcess(this);
-    mosaicProcess_->setProcessChannelMode(QProcess::MergedChannels);
-    connect(mosaicProcess_, &QProcess::errorOccurred, this, [this](QProcess::ProcessError) {
-        appendLog("Mosaic process error: " + mosaicProcess_->errorString());
-        mosaicTestButton_->setEnabled(true);
-        mosaicStitchButton_->setEnabled(true);
+        for (int count : {1, 4, 8, 1080}) {
+            double previous = 181.0;
+            for (int acquired=0; acquired<count; ++acquired) {
+                const double angle = ctStepProjectionAngle(0, count, acquired, true);
+                const int filenameIndex = count-acquired;
+                ok = ok && angle < previous && std::abs(angle - ctStepProjectionAngle(0, count, filenameIndex-1, false)) < 1e-9;
+                previous = angle;
+            }
+            ok = ok && std::abs(previous) < 1e-9;
+        }
+        // Exercise the production metadata/endpoint handler for both sweep directions.
+        for (bool reverse : {false, true}) {
+            ctSettings_ = {}; ctSettings_.mode = CtAcquisitionMode::FlyScan;
+            ctSettings_.projectionCount = 8; ctSettings_.autoCor = true;
+            ctSettings_.reverseAngle = reverse; ctSettings_.rawFrameStride = 7;
+            ctSettings_.logicalBeginningAngleDeg = 12.5;
+            ctSettings_.beginningAngleDeg = 12.5 + (reverse ? 180 : 0);
+            ctFlyFrames_.clear(); ctCor180Frame_ = {}; ctPendingFinishErrorMessage_.clear();
+            ctRunning_ = true; actualCtImageSizeKnown_ = false;
+            QVector<ContinuousFrameMetadata> frames;
+            for (int k=0;k<=8;++k) {
+                ContinuousFrameMetadata m; const auto a = ctFlyFrameAddress(k,8,reverse,true);
+                m.logicalIndex=k; m.fileIndex=a.fileIndex; m.cor180=a.reference;
+                m.deviceFrameNumber=100+7*k; m.bofTimestampNs=1000000LL+84000000LL*k;
+                m.width=8;m.height=8;frames.append(m);
+            }
+            handleContinuousFrameBatch(frames,true,"simulated sweep");
+            ok = ok && ctPendingFinishErrorMessage_.isEmpty() && ctProjectionIndex_==8
+                && ctCor180Frame_.value("ENDPOINT_VERIFIED").toBool()
+                && std::abs(ctCor180Frame_.value("ESTIMATED_ANGLE_DEG").toDouble()-192.5)<1e-9;
+            for (const auto& frame : ctFlyFrames_)
+                ok = ok && std::abs(frame.value("ESTIMATED_ANGLE_DEG").toDouble()
+                    - (12.5+(frame.value("FILE_INDEX").toInt()-1)*22.5))<1e-9;
+            ctRunning_=false;
+        }
+        if (qEnvironmentVariableIsSet("CT_MOSAIC_TEST_FAILURE"))
+            ok = !mosaicFormalRecord_.value("COMPLETED").toBool() && mosaicFormalIndex_ == 0
+                && !mosaicFormalRecord_.value("ERROR").toString().isEmpty() && reconQueuePaths_.isEmpty();
+        atomicJson(QDir(root).filePath("parallel_queue_test.json"),mosaicFormalRecord_);
+        QFile report(QDir(root).filePath("state_machine_test.txt"));
+        if (report.open(QIODevice::WriteOnly)) report.write(ok ? "PASS: Mosaic state-machine regression\n" : "FAIL\n");
+        QCoreApplication::exit(ok ? 0 : 9);
     });
-    connect(mosaicProcess_, &QProcess::readyReadStandardOutput, this, [this]() {
-        auto lines = QString::fromUtf8(mosaicProcess_->readAllStandardOutput()).split('\n', Qt::SkipEmptyParts);
-        for (auto &line : lines)
-            appendLog(line.trimmed());
-    });
-    connect(mosaicProcess_, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
-            [this](int code, QProcess::ExitStatus) {
-                appendLog(QString("Mosaic process finished: exit %1.").arg(code));
-                mosaicTestButton_->setEnabled(true);
-                mosaicStitchButton_->setEnabled(true);
-            });
-    mosaicTestButton_->setEnabled(false);
-    mosaicStitchButton_->setEnabled(false);
-    mosaicProcess_->start(exe, args);
-}
-
-void MainWindow::queueMosaicReconstruction()
-{
-    if (mosaicRunning_ || ctRunning_ || controller_.isBusy() || !reconQueuePaths_.isEmpty() ||
-        (mosaicProcess_ && mosaicProcess_->state() != QProcess::NotRunning))
-    {
-        appendLog("Finish active jobs before re-queueing a mosaic.");
-        return;
-    }
-    auto read = [](const QString &path) {
-        QFile f(path);
-        if (!f.open(QIODevice::ReadOnly))
-            throw std::runtime_error(("Cannot read " + path).toStdString());
-        const auto doc = QJsonDocument::fromJson(f.readAll());
-        if (!doc.isObject())
-            throw std::runtime_error("Invalid mosaic JSON.");
-        return doc.object();
-    };
-    try
-    {
-        const QString manifest = mosaicManifestEdit_->text().trimmed();
-        const auto m = read(manifest);
-        if (m.value("TYPE").toString() != "CT_STREAM_MOSAIC" || !m.value("COMPLETED").toBool())
-            throw std::runtime_error("Select a completed mosaic manifest.");
-        const QString root = QFileInfo(manifest).absolutePath();
-        const QString folder = mosaicTileReconName_->text().trimmed();
-        if (folder.isEmpty() || folder == "." || folder == ".." || folder.contains('/') || folder.contains('\\'))
-            throw std::runtime_error("Use a new tile reconstruction folder name, e.g. ReconAlpha20.");
-        const QString output = mosaicOutputName_->text().trimmed();
-        if (output.isEmpty() || output == "." || output == ".." || output.contains('/') || output.contains('\\') ||
-            QFileInfo::exists(QDir(root).filePath(output)))
-            throw std::runtime_error("Choose a new mosaic output folder name.");
-        const auto config = MosaicConfig::fromJson(m.value("CONFIG").toObject());
-        QString frozen = mosaicRegistration_->text().trimmed();
-        const QString defaultGeometry = QDir(root).filePath("MosaicRecon/reconstruction.json");
-        if (frozen.isEmpty() && QFileInfo::exists(defaultGeometry))
-            frozen = defaultGeometry;
-        if (!frozen.isEmpty())
-        {
-            const auto prior = read(frozen);
-            const QString fingerprint = QString::fromLatin1(
-                QCryptographicHash::hash(QJsonDocument(m).toJson(QJsonDocument::Compact), QCryptographicHash::Sha256)
-                    .toHex());
-            if (!prior.value("COMPLETED").toBool() || prior.value("SOURCE_SHA256").toString() != fingerprint)
-                throw std::runtime_error("Reuse registration must be a completed result for this same mosaic.");
-            mosaicRegistration_->setText(frozen);
-        }
-        const auto tiles = m.value("TILES").toArray();
-        if (tiles.isEmpty())
-            throw std::runtime_error("Mosaic contains no tiles.");
-        QVector<QPair<QString, QJsonObject>> jobs;
-        for (auto v : tiles)
-        {
-            const QString name = v.toObject().value("DIRECTORY").toString();
-            if (name.isEmpty() || name.contains('/') || name.contains('\\') || name == "..")
-                throw std::runtime_error("Invalid tile directory.");
-            const QString projection = QDir(root).filePath(name);
-            const auto scan = read(QDir(projection).filePath("scan_manifest.json"));
-            if (!scan.value("COMPLETED").toBool())
-                throw std::runtime_error("Incomplete tile scan.");
-            const QString out = QDir(projection).filePath(folder);
-            if (QFileInfo::exists(out))
-                throw std::runtime_error("Tile output already exists; choose a new folder name.");
-            AppConfig cfg = configFromUi();
-            cfg.io.saveDepth = SaveDepth::Bit32;
-            cfg.io.saveFormat = "tiff";
-            cfg.io.correctionMode = CorrectionMode::Flat;
-            cfg.phase.pixelSizeUm = float(config.pixelUm);
-            cfg.geometry.corAuto = true;
-            cfg.geometry.corShift = 0;
-            if (cfg.io.reconMethod == ReconMethod::RealTimeFBP)
-                cfg.io.reconMethod = ReconMethod::OfflineFBP;
-            if (m.contains("CALIBRATED_RECON_METHOD") &&
-                m.value("CALIBRATED_RECON_METHOD").toString() != toString(cfg.io.reconMethod))
-                throw std::runtime_error("Mosaic axis mapping was calibrated for a different reconstruction method.");
-            cfg.io.watchDir = projection;
-            cfg.io.saveDir = out;
-            jobs.append({QDir(out).filePath("reconstruction.json"),
-                         QJsonObject{{"TYPE", "CT_STREAM_RECON_JOB"},
-                                     {"VERSION", 1},
-                                     {"STATUS", "queued"},
-                                     {"JOB_SOURCE", "MOSAIC_RECON"},
-                                     {"PROJECTION_DIR", projection},
-                                     {"OUTPUT_DIR", out},
-                                     {"SETTINGS", QJsonObject{{"RECON_CONFIG", cfg.toJsonObject()}}}}});
-        }
-        for (auto &job : jobs)
-        {
-            if (!QDir().mkpath(QFileInfo(job.first).absolutePath()) || !atomicJson(job.first, job.second))
-                throw std::runtime_error("Could not save a tile reconstruction job.");
-        }
-        for (auto &job : jobs)
-            reconQueuePaths_.append(job.first);
-        mosaicAutoFusionManifest_ = manifest;
-        mosaicAutoFusionTileRecon_ = folder;
-        mosaicAutoFusionOutput_ = output;
-        mosaicAutoFusionRegistration_ = frozen;
-        refreshReconQueue();
-        startNextQueuedReconstruction();
-        appendLog(QString("Queued %1 float tile reconstructions; fusion will follow automatically.").arg(jobs.size()));
-    }
-    catch (const std::exception &e)
-    {
-        appendLog("Mosaic requeue failed: " + QString::fromUtf8(e.what()));
-    }
-}
-void MainWindow::maybeStartMosaicFusion()
-{
-    if (mosaicAutoFusionManifest_.isEmpty() || mosaicRunning_ || ctRunning_ || controller_.isBusy() ||
-        !reconQueuePaths_.isEmpty() || !activeQueueJobPath_.isEmpty() ||
-        (mosaicProcess_ && mosaicProcess_->state() != QProcess::NotRunning))
-        return;
-    mosaicManifestEdit_->setText(mosaicAutoFusionManifest_);
-    mosaicTileReconName_->setText(mosaicAutoFusionTileRecon_);
-    mosaicOutputName_->setText(mosaicAutoFusionOutput_);
-    mosaicRegistration_->setText(mosaicAutoFusionRegistration_);
-    mosaicAutoFusionManifest_.clear();
-    launchMosaicStitch(false);
-}
-void MainWindow::runMosaicQueueSmoke()
-{
-    if (!qEnvironmentVariableIsSet("CT_UI_SMOKE"))
-        return;
-    const QString root = qEnvironmentVariable("CT_MOSAIC_QUEUE_TEST");
-    QFile f(QDir(root).filePath("test_config.json"));
-    if (!f.open(QIODevice::ReadOnly))
-    {
-        QCoreApplication::exit(4);
-        return;
-    }
-    applyConfig(AppConfig::fromJsonObject(QJsonDocument::fromJson(f.readAll()).object()));
-    mosaicManifestEdit_->setText(QDir(root).filePath("mosaic_manifest.json"));
-    mosaicTileReconName_->setText(qEnvironmentVariable("CT_MOSAIC_TEST_TILE_RECON", "Recon"));
-    mosaicOutputName_->setText(qEnvironmentVariable("CT_MOSAIC_TEST_OUTPUT", "MosaicRecon"));
-    mosaicRegistration_->setText(qEnvironmentVariable("CT_MOSAIC_TEST_REGISTRATION"));
-    queueMosaicReconstruction();
-    auto *watch = new QTimer(this);
-    auto *deadline = new QTimer(this);
-    deadline->setSingleShot(true);
-    connect(deadline, &QTimer::timeout, this, []() { QCoreApplication::exit(6); });
-    deadline->start(120000);
-    connect(watch, &QTimer::timeout, this, [this, root, watch, deadline]() {
-        if (!mosaicProcess_ || mosaicProcess_->state() != QProcess::NotRunning)
-            return;
-        watch->stop();
-        deadline->stop();
-        QFile report(QDir(root).filePath(mosaicOutputName_->text() + "/reconstruction.json"));
-        bool ok = mosaicProcess_->exitCode() == 0 && report.open(QIODevice::ReadOnly) &&
-                  QJsonDocument::fromJson(report.readAll()).object().value("COMPLETED").toBool();
-        if (ok)
-            close();
-        else
-            QCoreApplication::exit(5);
-    });
-    watch->start(100);
+    poll->start(50);
+    QTimer::singleShot(30000, this, []() { QCoreApplication::exit(10); });
 }
 } // namespace ct

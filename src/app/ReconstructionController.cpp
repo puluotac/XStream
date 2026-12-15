@@ -20,7 +20,7 @@ namespace
 
 bool isOfflineMethod(ReconMethod method)
 {
-    return method == ReconMethod::OfflineFBP || method == ReconMethod::OfflineGridrec;
+    return method == ReconMethod::OfflineFBP;
 }
 
 void appendReconDebug(const QString& text)
