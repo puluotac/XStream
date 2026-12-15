@@ -1,4 +1,5 @@
 #pragma once
+#include "core/stitch/MosaicGeometryCorrection.h"
 
 #include "core/stitch/Mosaic.h"
 #include <QStringList>
@@ -19,6 +20,10 @@ struct Correction
     // centre-relative pixel vector. Positive angles turn right on screen.
     cv::Point2d translation{};
     double radians = 0;
+    double zShift = 0;
+    // Center-relative transform used for a volume fit. For a planar fit
+    // the existing translation/radians representation is retained.
+    cv::Matx33d linear = cv::Matx33d::eye();
 };
 
 struct Registration
@@ -26,8 +31,12 @@ struct Registration
     QVector<Correction> corrections;
     QJsonObject report;
     QString warning;
+    bool volumetric = false;
+    GeometryCorrection geometry;
 };
 
 Registration registerTiles(const QVector<DiskTile> &tiles, int width, double radius,
                            const std::atomic_bool &stop, const MosaicLog &log);
+Registration registerVolumes(const QVector<DiskTile> &tiles, int width, double radius,
+                             const QString &model, const std::atomic_bool &stop, const MosaicLog &log);
 } // namespace ct::mosaic

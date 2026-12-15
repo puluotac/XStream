@@ -103,7 +103,12 @@ QWidget *MainWindow::createMosaicPage()
     form->addRow("X90 start (um)", mosaicPreviewX90Start_); form->addRow("X90 step (um, signed)", mosaicPreviewX90Step_); form->addRow("X90 positions", mosaicPreviewX90Count_);
     form->addRow(new QLabel("Shared height rows", page));
     form->addRow("Z start (um)", mosaicPreviewZStart_); form->addRow("Z step (um, signed)", mosaicPreviewZStep_); form->addRow("Z positions", mosaicPreviewZCount_);
-    mosaicPreviewPlanLabel_ = new QLabel(page); mosaicPreviewPlanLabel_->setWordWrap(true); form->addRow(mosaicPreviewPlanLabel_);
+    mosaicPreviewPlanLabel_ = new QLabel(page);
+    mosaicPreviewPlanLabel_->setObjectName("mosaicCoveragePlan");
+    mosaicPreviewPlanLabel_->setWordWrap(true);
+    form->addRow(mosaicPreviewPlanLabel_);
+    for (auto *spin : {cameraRoiWidthSpin_,cameraRoiHeightSpin_})
+        connect(spin,qOverload<int>(&QSpinBox::valueChanged),this,[this] { updateMosaicPlan(); });
     mosaicPreviewStartButton_ = new QPushButton("Start projection coverage preview", page);
     connect(mosaicPreviewStartButton_, &QPushButton::clicked, this, &MainWindow::startMosaicAcquisition); form->addRow(mosaicPreviewStartButton_);
     mosaicFormalStartButton_ = new QPushButton("Start formal Mosaic CT (X90 × X0 × Z)", page);
@@ -179,8 +184,38 @@ void MainWindow::updateMosaicPlan()
 {
     if (!mosaicPreviewPlanLabel_) return;
     const int n0 = mosaicPreviewX0Count_->value() * mosaicPreviewZCount_->value(), n90 = mosaicPreviewX90Count_->value() * mosaicPreviewZCount_->value();
-    mosaicPreviewPlanLabel_->setText(QString("Preview plan: R=0 %1 positions + R=90 %2 positions = %3 projections + 2 flats; shared Z rows=%4. One flat per direction using Shared Y flat move.").arg(n0).arg(n90).arg(n0+n90).arg(mosaicPreviewZCount_->value()));
-}void MainWindow::setMosaicLocked(bool locked)
+    const auto c=mosaicConfigFromUi();
+    const int height=cameraRoiHeightSpin_->value();
+    const auto plan=mosaicCoveragePlan(c,cameraRoiWidthSpin_->value(),height);
+    QStringList lines;
+    lines << QStringLiteral("预览 %1 + %2 张，另拍 2 张平场。正式采集 %3 套 CT。")
+        .arg(n0).arg(n90).arg(qint64(c.previewX0Count)*c.previewX90Count*c.previewZCount);
+    if (plan.hasXY) {
+        const double requested=mosaicReconRadius_ ? mosaicReconRadius_->value() : 1600.;
+        const double used=std::min(requested,plan.maximumRadius);
+        const double margin=used-plan.radiusThreshold;
+        if (plan.maximumRadius<=plan.radiusThreshold)
+            lines << QStringLiteral("横向覆盖不足，请缩小步距。需要 R > %1 px，最大 %2 px。")
+                .arg(plan.radiusThreshold,0,'f',2).arg(plan.maximumRadius,0,'f',1);
+        else
+            lines << QStringLiteral("理想网格建议 R ≥ %1 px，当前半径余量 %2 px。%3")
+                .arg(std::floor(plan.radiusThreshold)+1,0,'f',0).arg(margin,0,'f',1)
+                .arg(margin<=0 ? QStringLiteral("有缺口风险。") :
+                     margin<plan.maximumRadius*.02 ? QStringLiteral("余量较小。") : QString());
+    }
+    if (plan.hasZ) {
+        if (plan.zOverlap <= 0)
+            lines << QStringLiteral("Z 没有重叠，请缩小步距。");
+        else
+            lines << QStringLiteral("Z 重叠 %1 层（%2%）。%3")
+                .arg(plan.zOverlap, 0, 'f', 1).arg(100. * plan.zOverlap / height, 0, 'f', 1)
+                .arg(plan.zOverlap < 16 ? QStringLiteral("可用于配准的层数较少。") : QString());
+    }
+    if (plan.repeatedPosition) lines << QStringLiteral("步距为零，同一位置会重复采集。");
+    mosaicPreviewPlanLabel_->setText(lines.join('\n'));
+}
+
+void MainWindow::setMosaicLocked(bool locked)
 {
     for (auto *w : {static_cast<QWidget *>(ctModeTabs_), static_cast<QWidget *>(ctSavePathEdit_),
                     static_cast<QWidget *>(ctProjectionNumSpin_), static_cast<QWidget *>(ctBeginningAngleSpin_),

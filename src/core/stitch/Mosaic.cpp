@@ -1,5 +1,5 @@
 #include "core/stitch/Mosaic.h"
-#include "core/stitch/MosaicRegistration.h"
+#include "core/stitch/MosaicFusion.h"
 #include "core/common/SliceGeometry.h"
 #include "core/io/ImageFileIo.h"
 #include <QCryptographicHash>
@@ -7,6 +7,7 @@
 #include <QFile>
 #include <QElapsedTimer>
 #include <QFileInfo>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QSaveFile>
@@ -14,7 +15,8 @@
 #include <QStorageInfo>
 #include <algorithm>
 #include <cmath>
-#include <opencv2/imgproc.hpp>
+#include <limits>
+#include <vector>
 #include <stdexcept>
 
 namespace ct
@@ -186,82 +188,260 @@ MosaicPlan makeMosaicPlan(const MosaicConfig &c, int w, int h)
     return p;
 }
 
+MosaicCoveragePlan mosaicCoveragePlan(const MosaicConfig &c, int width, int height)
+{
+    require(std::isfinite(c.pixelUm) && c.pixelUm > 0 && width > 0 && height > 0,
+            "Invalid projection size or pixel calibration.");
+    MosaicCoveragePlan plan;
+    const double x = c.previewX0Count>1 ? std::abs(c.previewX0StepUm)/c.pixelUm : 0.;
+    const double y = c.previewX90Count>1 ? std::abs(c.previewX90StepUm)/c.pixelUm : 0.;
+    const double z = c.previewZCount>1 ? std::abs(c.previewZStepUm)/c.pixelUm : 0.;
+    plan.hasXY = c.previewX0Count>1 || c.previewX90Count>1;
+    plan.hasZ = c.previewZCount>1;
+    plan.repeatedPosition = (c.previewX0Count>1 && x==0) || (c.previewX90Count>1 && y==0)
+                         || (plan.hasZ && z==0);
+    plan.radiusThreshold = .5*std::hypot(x,y);
+    plan.maximumRadius = .5*(width-1);
+    plan.zOverlap = height-z;
+    return plan;
+}
+
+double mosaicCellRadius(const std::array<cv::Point2d,4> &corners)
+{
+    // Clip each site's Voronoi polygon against the other three bisectors.
+    // Within it, distance to the nearest site is convex and its maximum
+    // is attained at a vertex. A skew quadrilateral's centroid can miss it.
+    double bound=0;
+    for (const auto &site : corners) {
+        std::vector<cv::Point2d> cell(corners.begin(),corners.end());
+        for (const auto &other : corners) {
+            const auto n=other-site;
+            if (n.dot(n)<1e-18 || cell.empty()) continue;
+            const auto mid=(other+site)*.5;
+            std::vector<cv::Point2d> kept;
+            auto a=cell.back();
+            double da=(a-mid).dot(n);
+            for (auto b : cell) {
+                const double db=(b-mid).dot(n);
+                if ((da<=0)!=(db<=0)) kept.push_back(a+(b-a)*(da/(da-db)));
+                if (db<=0) kept.push_back(b);
+                a=b;
+                da=db;
+            }
+            cell.swap(kept);
+        }
+        for (auto p : cell) bound=std::max(bound,cv::norm(p-site));
+    }
+    return bound;
+}
+
 namespace
 {
 using mosaic::DiskTile;
 
-// Check each four-tile junction at its geometric centre. This is a support
-// check, independent of sample intensity and of the snake traversal order.
-// It cannot predict registration errors or gaps elsewhere in a distorted grid.
-QJsonObject checkGridCenters(const QVector<DiskTile> &inputs, int nx, int ny, int nz,
-                             double radius, double maxRadius)
+QString jsonFingerprint(const QJsonObject &object)
 {
-    QVector<cv::Point2d> xy(inputs.size());
-    for (const auto &tile : inputs)
-        xy[(tile.iz * ny + tile.iy) * nx + tile.ix] = {tile.origin[0], tile.origin[1]};
-    double threshold = 0;
-    int uncovered = 0;
+    return QString::fromLatin1(QCryptographicHash::hash(
+        QJsonDocument(object).toJson(QJsonDocument::Compact), QCryptographicHash::Sha256).toHex());
+}
+
+mosaic::Registration reuseRegistration(const QJsonObject &reference, const QString &sourceFingerprint,
+                                       const QVector<DiskTile> &inputs, const QJsonArray &manifestTiles,
+                                       int width, int height)
+{
+    require(reference.value("TYPE") == "CT_STREAM_MOSAIC_RECON" && reference.value("COMPLETED").toBool()
+                && reference.value("SOURCE_SHA256") == sourceFingerprint
+                && reference.value("SLICE_COORDINATE_SYSTEM") == sliceGeometry::coordinateSystem,
+            "A completed registration from this Mosaic acquisition is required.");
+    const auto referenceGeometry = reference.value("TILE_SETTINGS").toObject().value("GEOMETRY").toObject();
+    require(referenceGeometry.value("VOL_W").toInt() == width && referenceGeometry.value("VOL_H").toInt() == height,
+            "Registration reference has different tile dimensions.");
+    mosaic::Registration fit;
+    fit.report = reference.value("REGISTRATION").toObject();
+    require(fit.report.value("STATUS") == "registered",
+            "Registration reference must have a complete image-based fit.");
+    fit.volumetric = fit.report.value("METHOD") == "motor-seeded-volume-ncc";
+    fit.warning = reference.value("REGISTRATION_WARNING").toString();
+    if (reference.contains("GEOMETRY_CORRECTION")) {
+        const auto correction = reference.value("GEOMETRY_CORRECTION").toObject();
+        const auto values = correction.value("COEFFICIENTS_PX").toArray();
+        fit.geometry.xyRadius = correction.value("XY_NORMALIZATION_PX").toDouble();
+        fit.geometry.zRadius = correction.value("Z_NORMALIZATION_PX").toDouble();
+        require(fit.volumetric && correction.value("MODEL") == "row-and-radius-polynomial-v1"
+                    && values.size() == 6 && fit.geometry.xyRadius == width * .5
+                    && fit.geometry.zRadius == height * .5, "Registration reference has incompatible local coordinates.");
+        for (int i = 0; i < 6; ++i)
+            fit.geometry.coefficients[i] = values[i].toDouble(std::numeric_limits<double>::quiet_NaN());
+        require(fit.geometry.plausible(), "Registration reference has invalid geometric correction.");
+    }
+    QHash<QString, QJsonObject> poses;
+    for (const auto &entry : reference.value("TILES").toArray()) {
+        const auto tile = entry.toObject();
+        poses.insert(tile.value("DIRECTORY").toString(), tile);
+    }
+    require(poses.size() == inputs.size(), "Registration reference has a different tile list.");
+    fit.corrections.resize(inputs.size());
+    const double invalid = std::numeric_limits<double>::quiet_NaN();
+    for (int i = 0; i < inputs.size(); ++i) {
+        const auto pose = poses.value(manifestTiles[i].toObject().value("DIRECTORY").toString());
+        const auto xy = pose.value("CORRECTION_XY_PX").toArray();
+        const auto affine = pose.value("LOCAL_TO_OUTPUT_XYZ").toArray();
+        require(xy.size() == 2 && affine.size() == 3 && unvec(pose.value("MECHANICAL_POSITION_PX").toArray()) == inputs[i].origin,
+                "Registration reference has an incomplete or mismatched tile pose.");
+        auto &tile = fit.corrections[i];
+        tile.translation = {xy[0].toDouble(invalid), xy[1].toDouble(invalid)};
+        tile.zShift = pose.value("CORRECTION_Z_PX").toDouble(invalid);
+        tile.radians = pose.value("ROTATION_RAD").toDouble(pose.value("ROTATION_DEG").toDouble(invalid) * CV_PI / 180.);
+        require(cv::norm(cv::Vec3d(tile.translation.x, tile.translation.y, tile.zShift)) <= std::max(128., .08 * width)
+                    && std::abs(tile.radians) <= 2.000001 * CV_PI / 180., "Invalid translation or rotation in registration reference.");
+        for (int row = 0; row < 3; ++row) {
+            const auto values = affine[row].toArray();
+            require(values.size() == 4, "Invalid transformation matrix in registration reference.");
+            for (int col = 0; col < 3; ++col) tile.linear(row, col) = values[col].toDouble(invalid);
+        }
+        const double scale = std::cbrt(cv::determinant(tile.linear));
+        require(std::abs(scale - 1.) <= .008001, "Invalid scale in registration reference.");
+        const auto rotation = tile.linear * (1. / scale);
+        require(cv::norm(rotation.t() * rotation - cv::Matx33d::eye()) < 1.e-8
+                    && cv::trace(rotation) >= 1. + 2. * std::cos(2.000001 * CV_PI / 180.)
+                    && rotation(2, 2) >= std::cos(.500001 * CV_PI / 180.),
+                "Invalid rigid rotation in registration reference.");
+    }
+    fit.report["REFERENCE_SHA256"] = jsonFingerprint(reference);
+    return fit;
+}
+
+// Keep the original center-only count for comparison with past reports.
+QJsonObject checkGridCoverage(const QVector<DiskTile> &inputs,
+                              const QVector<mosaic::Placement> &poses, int nx, int ny, int nz,
+                              int height, double radius, double maxRadius,
+                              const mosaic::GeometryCorrection &geometry)
+{
+    QVector<mosaic::Placement> grid(inputs.size());
+    for (int index=0;index<inputs.size();++index) {
+        const auto &tile=inputs[index];
+        grid[(tile.iz*ny+tile.iy)*nx+tile.ix]=poses[index];
+    }
+    const auto interval=[&](const mosaic::Placement &p) {
+        const double h=(height-1)*.5;
+        const double radial = radius * (1. + geometry.xyScaleChange(radius));
+        const double edge = radial * std::hypot(p.linear(2,0), p.linear(2,1))
+            + std::abs(p.linear(2,2)) * geometry.zDisplacement(radius);
+        return cv::Vec2d(p.center[2]-p.linear(2,2)*h+edge,
+                         p.center[2]+p.linear(2,2)*(h+1.)-edge);
+    };
+    const auto center=[](const mosaic::Placement &p,double z) {
+        const double local=(z-p.center[2])/p.linear(2,2);
+        return cv::Point2d(p.center[0]+local*p.linear(0,2),p.center[1]+local*p.linear(1,2));
+    };
+    const auto inPlaneScale=[&](const mosaic::Placement &p) {
+        // Largest singular value of the inverse cross-section map
+        // gives a conservative inscribed circle in the output XY plane.
+        const auto &a=p.inverse;
+        const double xx=a(0,0)*a(0,0)+a(1,0)*a(1,0);
+        const double yy=a(0,1)*a(0,1)+a(1,1)*a(1,1);
+        const double xy=a(0,0)*a(0,1)+a(1,0)*a(1,1);
+        const double projected = 1. / std::sqrt(.5 * (xx+yy+std::hypot(xx-yy,2*xy)));
+        return projected * (1. - geometry.xyScaleChange(maxRadius));
+    };
+    double threshold=0,centroidThreshold=0;
+    int uncovered=0,cells=0,xyPairsAtRisk=0,xyIntervalsMissing=0;
+    // Track the common height interval of each XY layer as well as the
+    // overlap across layers at each grid cell.
+    QVector<cv::Vec2d> intervals;
+    for (const auto &p : grid) intervals.append(interval(p));
+    const auto checkPair = [&](int i, int j) {
+        const double lo = std::max(intervals[i][0], intervals[j][0]);
+        const double hi = std::min(intervals[i][1], intervals[j][1]);
+        if (hi <= lo) {
+            ++xyIntervalsMissing;
+            return;
+        }
+        const auto &a = grid[i], &b = grid[j];
+        const double span = std::max(cv::norm(center(a, lo) - center(b, lo)),
+                                     cv::norm(center(a, hi) - center(b, hi)));
+        const double required = .5 * span / std::min(inPlaneScale(a), inPlaneScale(b));
+        threshold = std::max(threshold, required);
+        if (radius <= required) ++xyPairsAtRisk;
+    };
+    for (int z = 0; z < nz; ++z)
+        for (int y = 0; y < ny; ++y)
+            for (int x = 0; x < nx; ++x) {
+                const int i = (z * ny + y) * nx + x;
+                if (x + 1 < nx) checkPair(i, i + 1);
+                if (y + 1 < ny) checkPair(i, i + nx);
+            }
+    int checked = 0, cellsWithoutCommonHeight = 0;
     for (int z = 0; z < nz; ++z)
         for (int y = 0; y + 1 < ny; ++y)
             for (int x = 0; x + 1 < nx; ++x)
             {
                 const int i = (z * ny + y) * nx + x;
-                const auto center = (xy[i] + xy[i+1] + xy[i+nx] + xy[i+nx+1]) * 0.25;
-                const double nearest = std::min({cv::norm(xy[i] - center), cv::norm(xy[i+1] - center),
-                                                 cv::norm(xy[i+nx] - center), cv::norm(xy[i+nx+1] - center)});
-                threshold = std::max(threshold, nearest);
-                // A point exactly on the circle has zero feather weight.
-                if (radius <= nearest) ++uncovered;
+                const std::array<int,4> indices{i,i+1,i+nx+1,i+nx};
+                double lo=-std::numeric_limits<double>::infinity();
+                double hi=std::numeric_limits<double>::infinity();
+                double scale=std::numeric_limits<double>::infinity();
+                for (int j : indices) {
+                    lo=std::max(lo,intervals[j][0]);
+                    hi=std::min(hi,intervals[j][1]);
+                    scale=std::min(scale,inPlaneScale(grid[j]));
+                }
+                if (hi <= lo) {
+                    ++cellsWithoutCommonHeight;
+                    continue;
+                }
+                ++checked;
+                double largest=0,centroid=0;
+                // For tilted cylinders evaluate the endpoints and midpoint
+                // of the common interval. This is a sampled geometry check.
+                for (auto zLevel : {lo,(lo+hi)*.5,hi}) {
+                    std::array<cv::Point2d,4> centers;
+                    for (int k=0;k<4;++k) centers[k]=center(grid[indices[k]],zLevel);
+                    const auto middle=(centers[0]+centers[1]+centers[2]+centers[3])*.25;
+                    double nearest=std::numeric_limits<double>::infinity();
+                    for (auto p : centers) nearest=std::min(nearest,cv::norm(p-middle));
+                    centroid=std::max(centroid,nearest/scale);
+                    largest=std::max(largest,mosaicCellRadius(centers)/scale);
+                }
+                if (radius<=centroid) ++uncovered;
+                if (radius<=largest) ++cells;
+                threshold=std::max(threshold,largest);
+                centroidThreshold=std::max(centroidThreshold,centroid);
             }
-    QJsonObject result{{"CHECKED_XY_CENTERS", (nx - 1) * (ny - 1) * nz},
-                       {"UNCOVERED_XY_CENTERS", uncovered}, {"RADIUS_THRESHOLD_PX", threshold}};
-    if (uncovered > 0) {
-        const auto hint = threshold < maxRadius
-            ? QStringLiteral("Use R >= %1 px for these centers.").arg(std::floor(threshold) + 1, 0, 'f', 0)
-            : QStringLiteral("Reduce the X0/X90 spacing on the next scan.");
-        result["WARNING"] = QStringLiteral("Mosaic coverage warning: effective R=%1 px leaves %2 four-tile center(s) uncovered. %3")
-                                .arg(radius, 0, 'f', 1).arg(uncovered).arg(hint);
+    QJsonObject result{{"CHECKED_XY_CENTERS", checked},
+                       {"UNCOVERED_XY_CENTERS", uncovered}, {"RADIUS_THRESHOLD_PX", threshold},
+                       {"CENTROID_THRESHOLD_PX",centroidThreshold}, {"XY_CELLS_AT_RISK",cells},
+                       {"XY_PAIRS_AT_RISK", xyPairsAtRisk},
+                       {"XY_PAIRS_WITHOUT_COMMON_HEIGHT", xyIntervalsMissing},
+                       {"XY_CELLS_WITHOUT_COMMON_HEIGHT", cellsWithoutCommonHeight},
+                       {"RADIUS_MARGIN_PX",radius-threshold}};
+    QStringList warnings;
+    int zGaps=0;
+    double zOverlap=std::numeric_limits<double>::infinity();
+    for (int i=0;i<(nz-1)*nx*ny;++i) {
+        const auto a=intervals[i], b=intervals[i+nx*ny];
+        const double overlap=std::min(a[1],b[1])-std::max(a[0],b[0]);
+        zOverlap=std::min(zOverlap,overlap);
+        if (overlap<=0) ++zGaps;
     }
+    if (nz>1) {
+        result["MIN_COMMON_Z_PX"]=zOverlap;
+        result["Z_NEIGHBOURS_AT_RISK"]=zGaps;
+        if (zGaps) warnings.append(QStringLiteral("Z coverage warning: %1 neighbouring stacks lack common axial support.").arg(zGaps));
+    }
+    if (xyIntervalsMissing || cellsWithoutCommonHeight)
+        warnings.append(QStringLiteral("Some XY neighbours have no shared height interval."));
+    if (cells > 0 || xyPairsAtRisk > 0) {
+        const auto hint = threshold < maxRadius
+            ? QStringLiteral("Use R >= %1 px for these cells.").arg(std::floor(threshold) + 1, 0, 'f', 0)
+            : QStringLiteral("Reduce the X0/X90 spacing on the next scan.");
+        warnings.append(QStringLiteral("Mosaic coverage warning: R=%1 px may leave gaps at %2 XY pairs and %3 four-tile junctions. %4")
+                                .arg(radius, 0, 'f', 1).arg(xyPairsAtRisk).arg(cells).arg(hint));
+    }
+    if (!warnings.isEmpty()) result["WARNING"]=warnings.join('\n');
     return result;
 }
 
-// Use full fractional coordinates. OpenCV 4 warpAffine quantizes the
-// interpolation phase to 1/32 px, even with a double-precision transform.
-// The same four coefficients weight both the signal and its valid support.
-void accumulateRigid(const cv::Mat &plane, const cv::Mat &radial, cv::Point2d center,
-                     double angle, float zWeight, cv::Mat &sum, cv::Mat &weights)
-{
-    const int w = plane.cols;
-    const double half = (w-1)*.5;
-    const double c = std::cos(angle), s = std::sin(angle);
-    const int left = std::max(0, int(std::floor(center.x-half))-1);
-    const int right = std::min(sum.cols, int(std::ceil(center.x+half))+2);
-    const int top = std::max(0, int(std::floor(center.y-half))-1);
-    const int bottom = std::min(sum.rows, int(std::ceil(center.y+half))+2);
-    if (left>=right || top>=bottom) return;
-    cv::parallel_for_(cv::Range(top,bottom), [&](const cv::Range &rows) {
-        for (int y=rows.start; y<rows.end; ++y) {
-            auto *dst = sum.ptr<float>(y);
-            auto *mask = weights.ptr<float>(y);
-            const double u0 = half + s*(y-center.y), v0 = half + c*(y-center.y);
-            for (int x=left; x<right; ++x) {
-                const double u=u0+c*(x-center.x), v=v0-s*(x-center.x);
-                // The outermost row and column have zero radial weight.
-                if (u<0 || v<0 || u>=w-1 || v>=w-1) continue;
-                const int ix=int(u), iy=int(v);
-                const float fx=float(u-ix), fy=float(v-iy);
-                const auto *r0=radial.ptr<float>(iy)+ix, *r1=radial.ptr<float>(iy+1)+ix;
-                const float a=(1-fx)*(1-fy)*r0[0], b=fx*(1-fy)*r0[1];
-                const float d=(1-fx)*fy*r1[0], e=fx*fy*r1[1];
-                const float weight=a+b+d+e;
-                if (weight==0) continue;
-                const auto *p=plane.ptr<float>(iy)+ix, *q=plane.ptr<float>(iy+1)+ix;
-                dst[x] += zWeight*(a*p[0]+b*p[1]+d*q[0]+e*q[1]);
-                mask[x] += zWeight*weight;
-            }
-        }
-    });
-}
 } // namespace
 cv::Vec3d mosaicVoxelOrigin(const QJsonObject &manifest, const QJsonObject &tile, const MosaicConfig &c)
 {
@@ -306,8 +486,9 @@ void stitchMosaic(const QString &manifest, const QString &output, const QString 
     for (const auto *key : {"RECONSTRUCTION_RADIUS_PX", "RECONSTRUCTION_FEATHER_PX"})
         if (processing.contains(key)) config[key] = processing.value(key);
     const auto c = MosaicConfig::fromJson(config);
-    int w = m.value("IMAGE_WIDTH").toInt(), h = m.value("IMAGE_HEIGHT").toInt();
-    require(w >= 8 && h >= 4 && c.pixelUm > 0,
+    const int w = m.value("IMAGE_WIDTH").toInt(), h = m.value("IMAGE_HEIGHT").toInt();
+    require(w >= 8 && h >= 4 && c.pixelUm > 0 && std::isfinite(c.pixelUm)
+                && c.overlap >= 0 && c.overlap < 1,
             "Invalid mosaic reconstruction parameters.");
     auto tiles = m.value("TILES").toArray();
     require(!tiles.empty() && tiles.size() <= 10000, "Invalid tile list.");
@@ -372,7 +553,9 @@ void stitchMosaic(const QString &manifest, const QString &output, const QString 
                 "Mosaic tile must be saved as unwindowed float32: " + name);
         require(io.value("RECON_METHOD").toString() == "OfflineFBP",
                 "Mosaic requires OfflineFBP tiles: " + name);
+        const auto stripe = params.value("STRIPE").toObject();
         QJsonObject settings{{"PHASE", params.value("PHASE")},
+                              {"STRIPE", stripe.value("ENABLE").toBool() ? stripe : QJsonObject{}},
                              {"PREPROCESS", prep},
                              {"GEOMETRY", geom},
                              {"RECON_METHOD", io.value("RECON_METHOD")},
@@ -383,17 +566,27 @@ void stitchMosaic(const QString &manifest, const QString &output, const QString 
             require(settings == referenceSettings,
                     "Tiles use different reconstruction settings (Alpha, geometry or preprocessing).");
         QString prefix = params.value("IO").toObject().value("FILE_PREFIX").toString("Slice");
-        QStringList names =
+        const QStringList names =
             QDir(d.directory).entryList({prefix + "_*.tif", prefix + "_*.tiff"}, QDir::Files, QDir::Name);
         require(names.size() == h, "Tile slice count mismatch: " + name);
+        const auto filenameKey = [](const QString &filename) {
+#ifdef Q_OS_WIN
+            return filename.toCaseFolded();
+#else
+            return filename;
+#endif
+        };
+        QHash<QString, QString> filenames;
+        for (const auto &filename : names) filenames.insert(filenameKey(filename), filename);
+        const QDir tileDirectory(d.directory);
+        d.files.reserve(h);
         for (int k = 0; k < h; ++k)
         {
             const QString stem = QString("%1_%2").arg(prefix).arg(k, 4, 10, QLatin1Char('0'));
-            QString path = QDir(d.directory).filePath(stem + ".tiff");
-            if (!QFileInfo::exists(path))
-                path = QDir(d.directory).filePath(stem + ".tif");
-            require(QFileInfo::exists(path), "Missing numbered tile slice: " + path);
-            d.files.append(path);
+            QString filename = filenames.value(filenameKey(stem + ".tiff"));
+            if (filename.isEmpty()) filename = filenames.value(filenameKey(stem + ".tif"));
+            require(!filename.isEmpty(), "Missing numbered tile slice: " + tileDirectory.filePath(stem));
+            d.files.append(tileDirectory.filePath(filename));
         }
         d.ix = t.value("IX").toInt(-1);
         d.iy = t.value("IY").toInt(-1);
@@ -407,29 +600,64 @@ void stitchMosaic(const QString &manifest, const QString &output, const QString 
         // the fixed mechanical calibration.  A stale VOXEL_ORIGIN from an old
         // manifest must never override the hardware position mapping.
         d.origin = mosaicVoxelOrigin(m, t, c);
+        for (int axis = 0; axis < 3; ++axis)
+            require(std::isfinite(d.origin[axis]) &&
+                        std::abs(d.origin[axis]) <= double(std::numeric_limits<int>::max() / 2),
+                    "Mosaic tile position is outside the supported pixel range: " + name);
         positions.append(d.origin);
         inputs.append(d);
     }
     const double maxRadius = (w - 1) / 2.0;
     const double requested = c.reconstructionRadiusPx > 0 ? c.reconstructionRadiusPx : w * c.usableDiameter / 2;
     const double radius = std::clamp(requested, 1.0, maxRadius);
-    const auto fit = mosaic::registerTiles(inputs,w,radius,stop,log);
+    const QString mode=processing.value("REGISTRATION_MODEL").toString("auto");
+    require(mode=="auto" || mode=="xy" || mode=="axial" || mode=="rigid-3d" ||
+            mode=="similarity-3d" || mode=="detector-geometry" || mode=="mechanical",
+            "Unknown Mosaic registration model.");
+    const bool multiHeight=std::any_of(inputs.cbegin(),inputs.cend(),[&](const DiskTile &t){
+        return t.iz!=inputs.front().iz;
+    });
+    const QString fingerprint = jsonFingerprint(m);
+    const QString referencePath = processing.value("REGISTRATION_FROM").toString().trimmed();
+    mosaic::Registration fit;
+    if (!referencePath.isEmpty()) {
+        require(mode == "auto", "Select either a registration reference or an explicit registration model.");
+        fit = reuseRegistration(readJson(referencePath), fingerprint, inputs, tiles, w, h);
+        log(QString("Mosaic reusing registration for %1 tiles from %2.").arg(inputs.size()).arg(referencePath));
+    } else if (mode=="mechanical") {
+        fit.corrections.resize(inputs.size());
+        fit.report={{"METHOD","mechanical"},{"STATUS","requested"},{"Z_MODE","measured"}};
+    } else if (mode!="xy" && (multiHeight || mode!="auto")) {
+        fit=mosaic::registerVolumes(inputs,w,radius,mode,stop,log);
+    } else {
+        fit=mosaic::registerTiles(inputs,w,radius,stop,log);
+    }
     checkStop(&stop);
     if (!fit.warning.isEmpty()) log("Mosaic registration warning: " + fit.warning);
+    QVector<mosaic::Placement> placements;
+    const cv::Vec3d half((w-1)*.5,(w-1)*.5,(h-1)*.5);
+    const double infinity = std::numeric_limits<double>::infinity();
+    cv::Vec3d lo(infinity, infinity, infinity), hi(-infinity, -infinity, -infinity);
     for (int i=0; i<inputs.size(); ++i) {
-        const auto shift=fit.corrections[i].translation;
-        positions[i] += cv::Vec3d(shift.x,shift.y,0.);
-        inputs[i].origin = positions[i];
-    }
-    // Output bounds enclose the complete translated circular support.
-    // Rotation is about the support centre and does not change its radius.
-    cv::Vec3d lo = positions[0], hi = positions[0] + cv::Vec3d(w, w, h);
-    for (auto p : positions)
-        for (int j = 0; j < 3; ++j)
-        {
-            lo[j] = std::min(lo[j], std::floor(p[j]));
-            hi[j] = std::max(hi[j], std::ceil(p[j] + (j == 2 ? h : w)));
+        auto p=mosaic::placement(inputs[i], fit.corrections[i], w, h, fit.volumetric, fit.geometry);
+        placements.append(p);
+        positions[i]=p.center-half;
+        for (int j=0;j<3;++j) {
+            if (j == 2 && fit.volumetric) {
+                // Bilinear interpolation extends the discrete radial mask
+                // by less than two pixels at its boundary.
+                const auto axial = mosaic::axialRange(p, h, radius + 2., fit.geometry);
+                lo[j] = std::min(lo[j], std::ceil(axial[0] - 1.e-8));
+                hi[j] = std::max(hi[j], std::ceil(axial[1] - 1.e-8));
+                continue;
+            }
+            const double lower=p.center[j]-p.extent[j];
+            const double upper=p.center[j]+p.extent[j]+std::abs(p.linear(j,2))*(j==2 ? 1. : 0.);
+            // Round harmless floating-point error on nominal integer bounds.
+            lo[j]=std::min(lo[j],std::floor(lower+1.e-8));
+            hi[j]=std::max(hi[j],std::ceil(upper+(j==2 ? 0. : 1.)-1.e-8));
         }
+    }
     if (m.contains("CORE_X_UM"))
     {
         const cv::Vec3d half(c.extentX0Um / (2 * c.pixelUm), c.extentX90Um / (2 * c.pixelUm),
@@ -441,12 +669,19 @@ void stitchMosaic(const QString &manifest, const QString &output, const QString 
             hi[j] = std::min(hi[j], std::ceil(centre[j] + half[j] + 1));
         }
     }
-    int outW = int(std::ceil(hi[0] - lo[0])), outH = int(std::ceil(hi[1] - lo[1])),
-        outZ = int(std::ceil(hi[2] - lo[2]));
-    require(outW > 0 && outH > 0 && outZ > 0, "Invalid output bounds.");
-    require(double(outW) * outH * 16 < 4. * 1024 * 1024 * 1024,
-            "Output slice working set exceeds 4 GiB; use spatial output chunks.");
-    const long double outputBytes = static_cast<long double>(outW) * outH * outZ * sizeof(float);
+    const cv::Vec3d span=hi-lo;
+    for (int j=0;j<3;++j) require(std::isfinite(span[j]) && span[j]>=1 && span[j]<=std::numeric_limits<int>::max(),
+                                  "Invalid Mosaic output bounds.");
+    const int outW=int(std::ceil(span[0])), outH=int(std::ceil(span[1])), totalZ=int(std::ceil(span[2]));
+    const bool registrationOnly=processing.value("REGISTRATION_ONLY").toBool();
+    const int firstZ=processing.value("OUTPUT_FIRST_SLICE").toInt(0);
+    const int outZ=processing.value("OUTPUT_SLICE_COUNT").toInt(totalZ-firstZ);
+    require(firstZ>=0 && firstZ<totalZ && outZ>0 && outZ<=totalZ-firstZ,"Invalid output Z interval.");
+    // Each output plane stays a classic TIFF. Row blocks cap memory even on
+    // wide grids with hundreds of millions of voxels per plane.
+    require(double(outW)*outH*sizeof(float)<double(std::numeric_limits<quint32>::max())-1024.,
+            "Each float32 slice must fit the classic TIFF size limit.");
+    const long double outputBytes=registrationOnly ? 0.L : static_cast<long double>(outW)*outH*outZ*sizeof(float);
     const long double requiredBytes = outputBytes * 1.02L + 64.0L * 1024 * 1024;
     const QString outputParent = QFileInfo(output).absolutePath();
     const QStorageInfo storage(outputParent);
@@ -461,26 +696,45 @@ void stitchMosaic(const QString &manifest, const QString &output, const QString 
             QString("Insufficient free space for Mosaic output: need %1 GiB, available %2 GiB.")
                 .arg(static_cast<double>(requiredBytes / gibibyte), 0, 'f', 2)
                 .arg(static_cast<double>(availableBytes / gibibyte), 0, 'f', 2));
-    const QString fingerprint = QString::fromLatin1(
-        QCryptographicHash::hash(QJsonDocument(m).toJson(QJsonDocument::Compact), QCryptographicHash::Sha256).toHex());
-    require(QDir().mkpath(output), "Cannot create mosaic output directory.");
+    require(QDir(outputParent).mkdir(QFileInfo(output).fileName()),
+            "Cannot create a new mosaic output directory: " + output);
     QJsonObject report{{"TYPE", "CT_STREAM_MOSAIC_RECON"},
-                       {"VERSION", 1},
+                       {"VERSION", 2},
                        {"SOURCE_SHA256", fingerprint},
                        {"COMPLETED", false},
                        {"TILE_RECON", tileReconName},
                        {"PIXEL_UM", c.pixelUm},
-                       {"OUTPUT_ORIGIN", vec(lo)},
+                       {"OUTPUT_ORIGIN", vec(lo+cv::Vec3d(0.,0.,firstZ))},
+                       {"FULL_OUTPUT_ORIGIN",vec(lo)},
+                       {"FULL_OUTPUT_SLICES",totalZ},
+                       {"OUTPUT_FIRST_SLICE",firstZ},
+                       {"OUTPUT_KIND",registrationOnly ? "registration" : "volume"},
+                       {"WRITTEN_SLICES",0},
                        {"WIDTH", outW},
                        {"HEIGHT", outH},
                        {"SLICES", outZ},
                        {"BLEND", "circular-feather"}};
     report["TILE_SETTINGS"] = referenceSettings;
     report["SLICE_COORDINATE_SYSTEM"] = sliceGeometry::coordinateSystem;
-    report["REGISTRATION_MODE"] = fit.report["STATUS"] == "registered" ? "global-rigid-xy" :
-        fit.report["STATUS"] == "partial" ? "partial-rigid-xy" : "fixed-mechanical-positions";
+    const bool matched=fit.report.value("STATUS")=="registered" || fit.report.value("STATUS")=="partial";
+    if (matched && fit.volumetric)
+        report["REGISTRATION_MODE"]=fit.report.value("MODEL");
+    else
+        report["REGISTRATION_MODE"]=fit.report["STATUS"]=="registered" ? "global-rigid-xy" :
+            fit.report["STATUS"]=="partial" ? "partial-rigid-xy" : "fixed-mechanical-positions";
     report["REGISTRATION"] = fit.report;
     if (!fit.warning.isEmpty()) report["REGISTRATION_WARNING"] = fit.warning;
+    if (fit.geometry.active()) {
+        QJsonArray coefficients;
+        for (double value : fit.geometry.coefficients.val) coefficients.append(value);
+        report["GEOMETRY_CORRECTION"] = QJsonObject{
+            {"MODEL", "row-and-radius-polynomial-v1"},
+            {"COEFFICIENTS_PX", coefficients},
+            {"XY_NORMALIZATION_PX", fit.geometry.xyRadius},
+            {"Z_NORMALIZATION_PX", fit.geometry.zRadius},
+            {"LOCAL_CENTER_XYZ_PX", vec(half)},
+            {"ORDER", "correct-local-coordinates-then-apply-affine"}};
+    }
     QJsonArray pp, placed;
     for (int i = 0; i < positions.size(); ++i)
     {
@@ -488,18 +742,24 @@ void stitchMosaic(const QString &manifest, const QString &output, const QString 
         const auto &d = inputs[i];
         const auto &correction = fit.corrections[i];
         const auto shift = correction.translation;
-        const double centre = (w-1)*.5;
-        const double cosine = std::cos(correction.radians), sine = std::sin(correction.radians);
-        const auto p = positions[i]-lo;
-        const QJsonArray affine{QJsonArray{cosine,-sine,p[0]+centre*(1-cosine+sine)},
-                                QJsonArray{sine,cosine,p[1]+centre*(1-cosine-sine)}};
+        const auto &p=placements[i];
+        const auto outputOrigin=lo+cv::Vec3d(0.,0.,firstZ);
+        const auto offset=p.center-outputOrigin-p.linear*half;
+        QJsonArray affine3;
+        for (int j=0;j<3;++j)
+            affine3.append(QJsonArray{p.linear(j,0),p.linear(j,1),p.linear(j,2),offset[j]});
+        const QJsonArray affine{QJsonArray{p.linear(0,0),p.linear(0,1),offset[0]},
+                                QJsonArray{p.linear(1,0),p.linear(1,1),offset[1]}};
         placed.append(QJsonObject{{"DIRECTORY", tiles[i].toObject().value("DIRECTORY")},
                                   {"IX", d.ix}, {"IY", d.iy}, {"IZ", d.iz},
-                                  {"MECHANICAL_POSITION_PX", vec(positions[i]-cv::Vec3d(shift.x,shift.y,0.))},
+                                  {"MECHANICAL_POSITION_PX",vec(d.origin)},
                                   {"CORRECTION_XY_PX", QJsonArray{shift.x,shift.y}},
-                                  {"ROTATION_DEG", correction.radians*180./CV_PI},
+                                  {"ROTATION_DEG",correction.radians*180./CV_PI},
+                                  {"ROTATION_RAD",correction.radians},
+                                  {"CORRECTION_Z_PX",correction.zShift},
+                                  {"LOCAL_TO_OUTPUT_XYZ",affine3},
                                   {"LOCAL_TO_OUTPUT_XY", affine},
-                                  {"OUTPUT_ORIGIN_PX", vec(positions[i] - lo)}});
+                                  {"OUTPUT_ORIGIN_PX",vec(positions[i]-outputOrigin)}});
     }
     report["POSITIONS"] = pp;
     report["TILES"] = placed;
@@ -513,92 +773,71 @@ void stitchMosaic(const QString &manifest, const QString &output, const QString 
         report["PROCESSING"] = QJsonObject{{"REQUESTED_RADIUS_PX", requested},
                                             {"RECONSTRUCTION_RADIUS_PX", radius},
                                             {"RECONSTRUCTION_FEATHER_PX", feather},
-                                            {"INTERPOLATION_XY", "bilinear"},
+                                            {"INTERPOLATION", "trilinear"},
                                             {"RADIOMETRIC_CORRECTION", false}};
-        if (hasGrid && nx >= 2 && ny >= 2) {
-            const auto coverage = checkGridCenters(inputs, nx, ny, nz, radius, maxRadius);
+        if (hasGrid && (nx > 1 || ny > 1 || nz > 1)) {
+            const auto coverage=checkGridCoverage(inputs, placements, nx, ny, nz, h, radius,
+                                                   maxRadius, fit.geometry);
             report["COVERAGE"] = coverage;
             if (coverage.contains("WARNING")) log(coverage.value("WARNING").toString());
         }
-        const double centre = (w - 1) / 2.;
-        cv::Mat radial(w,w,CV_32F);
-        cv::parallel_for_(cv::Range(0,w), [&](const cv::Range &rows) {
-            for (int y=rows.start; y<rows.end; ++y) {
-                auto *row = radial.ptr<float>(y);
-                for (int x=0; x<w; ++x)
-                    row[x] = float(std::clamp((radius-std::hypot(x-centre,y-centre))/feather,0.,1.));
-            }
-        });
-        struct SliceCache { int iz = -1; cv::Mat a, b; };
-        const bool cacheSlices = double(inputs.size()) * double(w) * double(w) * 2.0 * sizeof(float)
-            < 1024.0 * 1024.0 * 1024.0;
-        QVector<SliceCache> sliceCache(inputs.size());
-        QElapsedTimer fusionTimer; fusionTimer.start();
-        log(QString("Mosaic fusion: slice_cache=%1, parallel_rows=true, interpolation=bilinear")
-                .arg(cacheSlices ? "on" : "off"));
-        for (int z = 0; z < outZ; ++z)
-        {
+        checkStop(&stop);
+        if (registrationOnly) {
+            report["COMPLETED"]=true;
+            writeJson(reportPath,report);
+            log("Mosaic registration report saved.");
+            return;
+        }
+        constexpr int rowMemory=256*1024*1024;
+        const int blockRows=int(std::clamp<qint64>(rowMemory/(2*sizeof(float)*qint64(outW)),1,outH));
+        mosaic::Fuser fuser(w, h, radius, feather, c.overlap, stop, fit.geometry);
+        QElapsedTimer fusionTimer;
+        fusionTimer.start();
+        qint64 producerNanos = 0;
+        qint64 outputNanos = 0;
+        log(QString("Mosaic fusion: %1 row(s) per block, 2 GiB slice cache, %2 output planes.")
+                .arg(blockRows).arg(outZ));
+        for (int z=0;z<outZ;++z) {
             checkStop(&stop);
-            cv::Mat sum = cv::Mat::zeros(outH, outW, CV_32F), weights = cv::Mat::zeros(outH, outW, CV_32F);
-            for (int i = 0; i < inputs.size(); ++i)
-            {
-                auto p = positions[i] - lo;
-                double localZ = z - p[2];
-                int iz = int(std::floor(localZ));
-                if (iz < 0 || iz >= h)
-                    continue;
-                cv::Mat a, b;
-                if (cacheSlices)
-                {
-                    auto &cache = sliceCache[i];
-                    if (cache.iz + 1 == iz && !cache.b.empty()) {
-                        cache.a = cache.b;
-                        cache.b = iz + 1 < h ? readImageFile(inputs[i].files[iz + 1]) : cache.a;
-                        cache.iz = iz;
-                    } else if (cache.iz != iz) {
-                        cache.a = readImageFile(inputs[i].files[iz]);
-                        cache.b = iz + 1 < h ? readImageFile(inputs[i].files[iz + 1]) : cache.a;
-                        cache.iz = iz;
-                    }
-                    a = cache.a; b = cache.b;
-                }
-                else
-                {
-                    a = readImageFile(inputs[i].files[iz]);
-                    b = iz + 1 < h ? readImageFile(inputs[i].files[iz + 1]) : a;
-                }
-                require(a.type() == CV_32F && b.type() == CV_32F && a.size() == cv::Size(w,w) && b.size() == a.size(),
-                        "Wrong tile slice type or size: " + inputs[i].files[iz]);
-                const float fz = float(localZ - iz);
-                const double zWeight = std::min(1., std::min(localZ + 1., h - localZ) / std::max(1., h * c.overlap / 2));
-                cv::Mat plane = a, interpolated;
-                if (fz>0) {
-                    cv::addWeighted(a,1.-fz,b,fz,0.,interpolated);
-                    plane=interpolated;
-                }
-                require(cv::checkRange(plane), "Non-finite reconstructed sample during fusion.");
-                accumulateRigid(plane, radial, {p[0]+centre, p[1]+centre}, fit.corrections[i].radians,
-                                float(zWeight), sum, weights);
-                checkStop(&stop);
-            }
-            cv::parallel_for_(cv::Range(0, outH), [&](const cv::Range &rows) {
-                for (int y = rows.start; y < rows.end; ++y) {
-                    float *sv = sum.ptr<float>(y);
-                    const float *wv = weights.ptr<float>(y);
-                    for (int x = 0; x < outW; ++x)
-                        sv[x] = wv[x] > 1.e-5f ? sv[x] / wv[x] : 0.f;
-                }
-            });
             QString error;
-            require(writeImageFile(QDir(output).filePath(QString("Slice_%1.tif").arg(z + 1, 7, 10, QLatin1Char('0'))),
-                                   sum, &error),
-                    error);
-            if (z % 32 == 0 || z == outZ - 1)
+            const QString path=QDir(output).filePath(QString("Slice_%1.tif").arg(z+1,7,10,QLatin1Char('0')));
+            const auto rows=[&](int y0) {
+                checkStop(&stop);
+                QElapsedTimer timer;
+                timer.start();
+                const int rowCount=std::min(blockRows,outH-y0);
+                cv::Mat sum=cv::Mat::zeros(rowCount,outW,CV_32F);
+                cv::Mat weights=cv::Mat::zeros(rowCount,outW,CV_32F);
+                fuser.accumulate(inputs, placements, lo, y0, firstZ+z, sum, weights);
+                checkStop(&stop);
+                fuser.normalize(sum,weights);
+                checkStop(&stop);
+                producerNanos += timer.nsecsElapsed();
+                return sum;
+            };
+            QElapsedTimer timer;
+            timer.start();
+            const qint64 previousProducerNanos = producerNanos;
+            if (!writeFloatTiff(path, outW, outH, rows, &error))
+                throw std::runtime_error(QString("Could not save Mosaic slice %1 (%2).").arg(path, error).toStdString());
+            outputNanos += timer.nsecsElapsed() - (producerNanos - previousProducerNanos);
+            report["WRITTEN_SLICES"]=z+1;
+            if (z%32==0 || z==outZ-1) {
+                writeJson(reportPath,report);
                 log(QString("Mosaic saved %1/%2 slices (%3 x %4), elapsed=%5 s.")
-                        .arg(z + 1).arg(outZ).arg(outW).arg(outH)
-                        .arg(fusionTimer.elapsed() / 1000.0, 0, 'f', 1));
+                        .arg(z+1).arg(outZ).arg(outW).arg(outH)
+                        .arg(fusionTimer.elapsed()/1000.,0,'f',1));
+            }
         }
         report["FUSION_SECONDS"] = fusionTimer.elapsed() / 1000.0;
+        const auto stats = fuser.readStats();
+        report["FUSION_TIMING"] = QJsonObject{
+            {"TILE_READ_SECONDS", stats.nanoseconds * 1.e-9},
+            {"RESAMPLE_SECONDS", (producerNanos - stats.nanoseconds) * 1.e-9},
+            {"TIFF_WRITE_SECONDS", outputNanos * 1.e-9},
+            {"TILE_SLICES_READ", stats.slices},
+            {"TILE_SLICES_READ_IN_PARALLEL", stats.parallelReads},
+            {"TILE_SLICE_CACHE_HITS", stats.cacheHits}};
         report["COMPLETED"] = true;
         writeJson(reportPath, report);
         log("Mosaic fusion completed.");
@@ -606,7 +845,13 @@ void stitchMosaic(const QString &manifest, const QString &output, const QString 
     catch (const std::exception &e)
     {
         report["ERROR"] = QString::fromUtf8(e.what());
-        writeJson(reportPath, report);
+        try {
+            writeJson(reportPath, report);
+        } catch (const std::exception &reportError) {
+            // A failed write (for example, a full drive) can also prevent
+            // saving the diagnostic record. Preserve the original exception.
+            log(QString("Could not update the Mosaic report (%1).").arg(QString::fromUtf8(reportError.what())));
+        }
         throw;
     }
 }

@@ -526,12 +526,20 @@ int main(int argc, char **argv)
             if (args.size() > 5)
             {
                 const auto doc = QJsonDocument::fromJson(args[5].toUtf8());
-                insist(args.size() == 6 && doc.isObject(), "Expected a JSON object with radius and optional feather.");
+                insist(args.size() == 6 && doc.isObject(), "Expected a JSON object with Mosaic processing options.");
                 processing = doc.object();
-                for (const auto &key : processing.keys())
-                    insist((key == "RECONSTRUCTION_RADIUS_PX" || key == "RECONSTRUCTION_FEATHER_PX")
-                               && processing.value(key).isDouble() && processing.value(key).toDouble() >= 0,
-                           "Unsupported Mosaic setting or invalid radius/feather.");
+                for (const auto &key : processing.keys()) {
+                    const auto value=processing.value(key);
+                    bool valid=false;
+                    if (key=="RECONSTRUCTION_RADIUS_PX" || key=="RECONSTRUCTION_FEATHER_PX")
+                        valid=value.isDouble() && value.toDouble()>=0;
+                    else if (key=="REGISTRATION_MODEL" || key=="REGISTRATION_FROM")
+                        valid=value.isString() && !value.toString().trimmed().isEmpty();
+                    else if (key=="REGISTRATION_ONLY") valid=value.isBool();
+                    else if (key=="OUTPUT_FIRST_SLICE" || key=="OUTPUT_SLICE_COUNT")
+                        valid=value.isDouble() && value.toInt(-1)==value.toDouble() && value.toInt(-1)>=0;
+                    insist(valid,"Unsupported or invalid Mosaic processing setting.");
+                }
             }
             ct::stitchMosaic(args[2], args[3], args[4], *stop,
                              [](const QString &s) { std::cout << s.toStdString() << std::endl; }, processing);

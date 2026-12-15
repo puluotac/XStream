@@ -30,7 +30,7 @@ ctest --test-dir build/vs2022-release --output-on-failure -C Release
 - Kinetix/PVCAM capture and live preview controls.
 - Kohzu ARIES motor UI for sample and detector axes.
 - Concurrent TIFF output with a configurable writer count. Ordinary CT defaults to 16-bit output.
-- [BL16U2 Mosaic](docs/mosaic_ct.md) step/fly acquisition and float32 OfflineFBP stitching with measured motor positions and multi-slice rigid XY registration.
+- [BL16U2 Mosaic](docs/mosaic_ct.md) step/fly acquisition and float32 OfflineFBP stitching. Registration uses measured motor positions, with rigid XY refinement for a single height and volumetric refinement across Z overlaps.
 
 OfflineFBP now uses the same detector axes as real-time FBP. The new offline
 slice orientation is the old orientation rotated 90 degrees clockwise.

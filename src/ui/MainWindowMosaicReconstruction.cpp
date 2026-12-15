@@ -23,7 +23,7 @@ QWidget* MainWindow::createMosaicReconstructionPage()
     auto* page = new QWidget;
     auto* form = new QFormLayout(page);
     form->setRowWrapPolicy(QFormLayout::WrapLongRows);
-    auto* note = new QLabel(QStringLiteral("Select mosaic_manifest.json after OfflineFBP finishes. Mosaic refines motor positions by matching float32 slices, then applies one XY shift and rotation per tile. Output is saved in MosaicRecon_Rxxxx beside the manifest."), page);
+    auto* note = new QLabel(QStringLiteral("Select mosaic_manifest.json after OfflineFBP finishes. Mosaic uses matched float32 slices to refine measured positions. Multi-height scans also use the shared Z overlap. Output is saved in MosaicRecon_Rxxxx beside the manifest."), page);
     note->setWordWrap(true); form->addRow(note);
     auto* row = new QWidget(page); auto* layout = new QHBoxLayout(row); layout->setContentsMargins(0,0,0,0);
     mosaicReconManifestEdit_ = new QLineEdit(row); auto* browse = new QPushButton(QStringLiteral("Browse"), row);
@@ -34,6 +34,8 @@ QWidget* MainWindow::createMosaicReconstructionPage()
     });
     mosaicReconRadius_ = new QDoubleSpinBox(page); mosaicReconRadius_->setRange(1, 100000); mosaicReconRadius_->setDecimals(0); mosaicReconRadius_->setSingleStep(10); mosaicReconRadius_->setValue(1600);
     mosaicReconRadius_->setButtonSymbols(QAbstractSpinBox::NoButtons);
+    connect(mosaicReconRadius_,qOverload<double>(&QDoubleSpinBox::valueChanged),this,[this] { updateMosaicPlan(); });
+    updateMosaicPlan();
     mosaicReconRadius_->setToolTip(QStringLiteral("Trusted circular radius in pixels. To cover the center of a rectangular grid cell, use R greater than half its diagonal.")); form->addRow(QStringLiteral("拼接 R（像素）"), mosaicReconRadius_);
     auto* buttons = new QWidget(page); auto* bl = new QHBoxLayout(buttons); bl->setContentsMargins(0,0,0,0);
     mosaicReconStartButton_ = new QPushButton(QStringLiteral("Start Mosaic Recon"), buttons); mosaicReconStopButton_ = new QPushButton(QStringLiteral("Stop"), buttons); mosaicReconStopButton_->setEnabled(false);

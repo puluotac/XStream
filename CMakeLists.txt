@@ -98,6 +98,13 @@ add_library(ct_workstation_core STATIC
     src/core/stitch/Mosaic.h
     src/core/stitch/MosaicRegistration.h
     src/core/stitch/MosaicRegistration.cpp
+    src/core/stitch/MosaicGeometryCorrection.h
+    src/core/stitch/MosaicGraph.h
+    src/core/stitch/MosaicVolumeMatch.cpp
+    src/core/stitch/MosaicVolumeMatch.h
+    src/core/stitch/MosaicVolumeRegistration.cpp
+    src/core/stitch/MosaicFusion.h
+    src/core/stitch/MosaicFusion.cpp
     src/core/stitch/ProjectionPreview.cpp
     src/core/stitch/Mosaic.cpp
     src/core/config/AppConfig.h
@@ -349,3 +356,8 @@ add_executable(ct_mosaic_registration_tests tests/mosaic_registration_tests.cpp)
 target_link_libraries(ct_mosaic_registration_tests PRIVATE ct_workstation_core Qt6::Core)
 add_test(NAME ct_mosaic_registration_tests COMMAND ct_mosaic_registration_tests)
 set_tests_properties(ct_mosaic_registration_tests PROPERTIES TIMEOUT 90)
+
+add_executable(ct_mosaic_volume_tests tests/mosaic_volume_tests.cpp)
+target_link_libraries(ct_mosaic_volume_tests PRIVATE ct_workstation_core Qt6::Core)
+add_test(NAME ct_mosaic_volume_tests COMMAND ct_mosaic_volume_tests)
+set_tests_properties(ct_mosaic_volume_tests PROPERTIES TIMEOUT 150)

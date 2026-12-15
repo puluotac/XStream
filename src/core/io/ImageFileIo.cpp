@@ -5,6 +5,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QSaveFile>
 
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
@@ -233,40 +234,35 @@ bool writeUncompressedGray32FloatTiff(const QString& filePath, const cv::Mat& im
     return file.flush();
 }
 
-// Fast path for the uncompressed classic TIFF emitted by this application.
-// OpenCV's generic TIFF decoder first materializes the complete encoded file;
-// mapping the single strip avoids that temporary buffer on every Mosaic slice.
-cv::Mat readNativeFloatTiff(const QString& filePath)
+// Fast path for the single-strip float TIFF produced by this application.
+// Full slices are read directly into their destination. Region reads map the
+// payload so the matcher can skip pixels outside its windows.
+bool visitNativeFloatTiff(const QString& filePath,
+                          const std::function<bool(QFile&, cv::Size, qint64, qint64)>& reader)
 {
     QFile file(filePath);
     if (!file.open(QIODevice::ReadOnly) || file.size() < 16)
-        return {};
-    const uchar *data = file.map(0, file.size());
-    if (!data || data[0] != 'I' || data[1] != 'I' || data[2] != 42 || data[3] != 0) {
-        if (data) file.unmap(const_cast<uchar *>(data));
-        return {};
-    }
+        return false;
+    const auto header = file.read(512);
+    const auto headerSize = static_cast<quint64>(header.size());
+    const auto *data = reinterpret_cast<const uchar *>(header.constData());
+    if (headerSize < 16 || data[0] != 'I' || data[1] != 'I' || data[2] != 42 || data[3] != 0)
+        return false;
     auto u16 = [&](quint64 p) -> quint16 {
-        return p + 2 <= static_cast<quint64>(file.size())
-            ? quint16(data[p]) | (quint16(data[p + 1]) << 8) : 0;
+        return quint16(data[p]) | (quint16(data[p + 1]) << 8);
     };
     auto u32 = [&](quint64 p) -> quint32 {
-        return p + 4 <= static_cast<quint64>(file.size())
-            ? quint32(data[p]) | (quint32(data[p + 1]) << 8) | (quint32(data[p + 2]) << 16) |
-                (quint32(data[p + 3]) << 24) : 0;
+        return quint32(data[p]) | (quint32(data[p + 1]) << 8) | (quint32(data[p + 2]) << 16) |
+            (quint32(data[p + 3]) << 24);
     };
     const quint32 ifd = u32(4);
-    if (ifd < 8 || ifd + 2 > static_cast<quint64>(file.size())) {
-        file.unmap(const_cast<uchar *>(data));
-        return {};
-    }
+    if (ifd < 8 || quint64(ifd) + 2 > headerSize) return false;
     const quint16 count = u16(ifd);
-    if (ifd + 2 + static_cast<quint64>(count) * 12 + 4 > static_cast<quint64>(file.size())) {
-        file.unmap(const_cast<uchar *>(data));
-        return {};
-    }
+    const auto metadataEnd = quint64(ifd) + 2 + static_cast<quint64>(count) * 12 + 4;
+    if (metadataEnd > headerSize) return false;
     quint32 width = 0, height = 0, bits = 0, compression = 0, samples = 0, strip = 0, bytes = 0,
-            sampleFormat = 0, rowsPerStrip = 0;
+            sampleFormat = 0, rowsPerStrip = 0, photometric = kTiffPhotometricBlackIsZero,
+            orientation = kTiffOrientationTopLeft;
     auto value = [&](quint64 p, quint16 type, quint32 n) -> quint32 {
         if (n != 1) return 0;
         if (type == kTiffTypeShort) return u16(p);
@@ -283,7 +279,9 @@ cv::Mat readNativeFloatTiff(const QString& filePath)
         case kTiffTagImageLength: height = raw; break;
         case kTiffTagBitsPerSample: bits = raw; break;
         case kTiffTagCompression: compression = raw; break;
+        case kTiffTagPhotometricInterpretation: photometric = raw; break;
         case kTiffTagSamplesPerPixel: samples = raw; break;
+        case kTiffTagOrientation: orientation = raw; break;
         case kTiffTagStripOffsets: strip = raw; break;
         case kTiffTagRowsPerStrip: rowsPerStrip = raw; break;
         case kTiffTagStripByteCounts: bytes = raw; break;
@@ -291,28 +289,83 @@ cv::Mat readNativeFloatTiff(const QString& filePath)
         default: break;
         }
     }
+    if (width == 0 || height == 0 || width > INT_MAX || height > INT_MAX) return false;
     const quint64 expected = quint64(width) * height * sizeof(float);
-    if (width == 0 || height == 0 || bits != 32 || compression != kTiffCompressionNone ||
+    if (orientation != kTiffOrientationTopLeft || photometric != kTiffPhotometricBlackIsZero ||
+        file.size()>std::numeric_limits<quint32>::max() || bits != 32 || compression != kTiffCompressionNone ||
         (samples != 0 && samples != 1) || sampleFormat != kTiffSampleFormatIeeeFloat ||
-        rowsPerStrip != height || strip >= static_cast<quint32>(file.size()) || bytes != expected ||
-        quint64(strip) + bytes > static_cast<quint64>(file.size())) {
-        file.unmap(const_cast<uchar *>(data));
-        return {};
-    }
-    cv::Mat image(static_cast<int>(height), static_cast<int>(width), CV_32FC1);
-    std::memcpy(image.data, data + strip, static_cast<size_t>(bytes));
-    file.unmap(const_cast<uchar *>(data));
-    return image;
+        rowsPerStrip != height || strip < metadataEnd || bytes != expected ||
+        quint64(strip) + bytes > static_cast<quint64>(file.size()))
+        return false;
+    return reader(file, cv::Size(int(width),int(height)), strip, bytes);
 }
 
 } // namespace
 
+bool writeFloatTiff(const QString& filePath, int width, int height, const FloatTiffRows& rows,
+                    QString* errorMessage)
+{
+    const auto fail=[&](const QString& message) {
+        if (errorMessage) *errorMessage=message;
+        return false;
+    };
+    if (width<=0 || height<=0 || !rows) return fail(QStringLiteral("Invalid float TIFF size or row producer."));
+    const quint64 rowBytes64 = quint64(width)*sizeof(float);
+    if (rowBytes64>std::numeric_limits<quint32>::max() ||
+        quint64(height)>(std::numeric_limits<quint32>::max()-kTiffPixelOffset)/rowBytes64)
+        return fail(QStringLiteral("Uncompressed slice exceeds the 4 GiB classic TIFF limit."));
+    const quint64 pixelBytes64=rowBytes64*height;
+    if (!ensureOutputDirectory(filePath,errorMessage)) return false;
+    QSaveFile file(filePath);
+    if (!file.open(QIODevice::WriteOnly)) return fail(file.errorString());
+    QDataStream stream(&file);
+    stream.setByteOrder(QDataStream::LittleEndian);
+    stream << static_cast<quint8>('I') << static_cast<quint8>('I') << static_cast<quint16>(42) << kTiffIfdOffset;
+    stream << kTiffTagCount;
+    const quint32 pixelBytes = static_cast<quint32>(pixelBytes64);
+    writeTiffTag(stream, kTiffTagImageWidth, kTiffTypeLong, 1, static_cast<quint32>(width));
+    writeTiffTag(stream, kTiffTagImageLength, kTiffTypeLong, 1, static_cast<quint32>(height));
+    writeTiffTag(stream, kTiffTagBitsPerSample, kTiffTypeShort, 1, 32);
+    writeTiffTag(stream, kTiffTagCompression, kTiffTypeShort, 1, kTiffCompressionNone);
+    writeTiffTag(stream, kTiffTagPhotometricInterpretation, kTiffTypeShort, 1, kTiffPhotometricBlackIsZero);
+    writeTiffTag(stream, kTiffTagStripOffsets, kTiffTypeLong, 1, kTiffPixelOffset);
+    writeTiffTag(stream, kTiffTagSamplesPerPixel, kTiffTypeShort, 1, 1);
+    writeTiffTag(stream, kTiffTagRowsPerStrip, kTiffTypeLong, 1, static_cast<quint32>(height));
+    writeTiffTag(stream, kTiffTagStripByteCounts, kTiffTypeLong, 1, pixelBytes);
+    writeTiffTag(stream, kTiffTagPlanarConfiguration, kTiffTypeShort, 1, kTiffPlanarConfigurationContiguous);
+    writeTiffTag(stream, kTiffTagOrientation, kTiffTypeShort, 1, kTiffOrientationTopLeft);
+    writeTiffTag(stream, kTiffTagSampleFormat, kTiffTypeShort, 1, kTiffSampleFormatIeeeFloat);
+    stream << static_cast<quint32>(0);
+    if (stream.status() != QDataStream::Ok) {
+        if (errorMessage) *errorMessage = QStringLiteral("failed to write float TIFF header");
+        return false;
+    }
+    for (int row=0; row<height;) {
+        const cv::Mat image=rows(row);
+        if (image.empty() || image.type()!=CV_32FC1 || image.cols!=width || image.rows>height-row)
+            return fail(QStringLiteral("Invalid float TIFF row block."));
+        const qint64 rowBytes=static_cast<qint64>(rowBytes64);
+        if (image.isContinuous()) {
+            if (file.write(reinterpret_cast<const char*>(image.ptr<float>(0)),rowBytes*image.rows)!=rowBytes*image.rows)
+                return fail(file.errorString());
+        } else {
+            for (int y=0;y<image.rows;++y)
+                if (file.write(reinterpret_cast<const char*>(image.ptr<float>(y)),rowBytes)!=rowBytes)
+                    return fail(file.errorString());
+        }
+        row+=image.rows;
+    }
+    return file.commit() || fail(file.errorString());
+}
+
 cv::Mat readImageFile(const QString& filePath)
 {
     if (isTiffPath(filePath)) {
-        cv::Mat native = readNativeFloatTiff(filePath);
-        if (!native.empty())
-            return native;
+        cv::Mat native;
+        if (visitNativeFloatTiff(filePath,[&](QFile &file, cv::Size size, qint64 offset, qint64 length) {
+            native.create(size,CV_32F);
+            return file.seek(offset) && file.read(reinterpret_cast<char *>(native.data), length) == length;
+        })) return native;
     }
     QFile file(filePath);
     if (!file.open(QIODevice::ReadOnly))
@@ -333,6 +386,35 @@ cv::Mat readImageFile(const QString& filePath)
         cv::cvtColor(image, image, cv::COLOR_BGR2GRAY);
     }
     return image;
+}
+
+std::vector<cv::Mat> readFloatImageRegions(const QString& path, cv::Size size,
+                                           const std::vector<cv::Rect>& regions)
+{
+    for (auto r:regions)
+        if (r.empty() || (r & cv::Rect(0,0,size.width,size.height))!=r)
+            throw std::runtime_error("Invalid float TIFF region.");
+    std::vector<cv::Mat> result;
+    result.reserve(regions.size());
+    if (visitNativeFloatTiff(path,[&](QFile &file, cv::Size actual, qint64 offset, qint64 length) {
+        if (actual != size) return true;
+        const auto *data = file.map(offset, length);
+        if (!data) return false;
+        for (auto r:regions) {
+            cv::Mat crop(r.size(),CV_32F);
+            for (int y=0;y<r.height;++y) {
+                const auto idx=size_t(r.y+y)*size.width+r.x;
+                std::memcpy(crop.ptr(y),data+idx*sizeof(float),size_t(r.width)*sizeof(float));
+            }
+            result.push_back(std::move(crop));
+        }
+        file.unmap(const_cast<uchar *>(data));
+        return true;
+    })) return result;
+    const auto plane=readImageFile(path);
+    if (plane.type()==CV_32FC1 && plane.size()==size)
+        for (auto r:regions) result.push_back(plane(r).clone());
+    return result;
 }
 
 bool writeImageFile(const QString& filePath, const cv::Mat& image, QString* errorMessage)

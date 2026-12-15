@@ -19,10 +19,10 @@ Import Job 读取 queued 状态的 reconstruction.json。当前只支持 RealTim
 损坏的已有记录不能被静默覆盖；写入失败必须报告。
 
 Mosaic 拼接读取各块的 STATUS、SLICE_COORDINATE_SYSTEM 和 ACTUAL_PARAMETERS。各块须为同一坐标版本的 OfflineFBP 浮点 TIFF，角度、几何、预处理和相位设置须一致。不同块可有自己的 COR 和平场组。
-最终记录采用 CT_STREAM_MOSAIC_RECON 类型。PROCESSING 包含请求半径、实际半径、插值方法及羽化宽度。二维网格的 COVERAGE 记录配准后四块交界中心抽查结果。
+最终记录采用 CT_STREAM_MOSAIC_RECON 类型。PROCESSING 包含请求半径、实际半径、插值方法及羽化宽度。COVERAGE 记录校正后四块交界估算的最小半径以及上下高度间的保守重叠层数。
 
-- REGISTRATION_MODE 区分 global-rigid-xy、partial-rigid-xy 和 fixed-mechanical-positions。REGISTRATION 记录机械锚点、采样层号、边的匹配数量、NCC 中位数及拟合残差。残差以像素为单位，只统计拟合使用的点。匹配不足时请检查 REGISTRATION_WARNING 和各边的 REASON。
-- TILES 按目录名列出网格索引、机械位置 MECHANICAL_POSITION_PX、中心平移 CORRECTION_XY_PX 和转角 ROTATION_DEG。角度以画面顺时针为正。OUTPUT_ORIGIN_PX 是修正后图心减去半宽（使用 (W−1)/2）得到的参考原点，已扣除大画布起点。存在转角时，局部像素 (x,y) 的实际位置由 LOCAL_TO_OUTPUT_XY 乘以列向量 (x,y,1) 得到。Z 坐标仍取机械位置。
+- REGISTRATION_MODE 记录所选模型。REGISTRATION 记录机械锚点、采样层号、相邻块的匹配数量、NCC 中位数和拟合残差。多高度记录的 VALIDATION 报告留出高度的残差。匹配不足时请检查 REGISTRATION_WARNING 和各边的 REASON。复用坐标时，REFERENCE_SHA256 标明配准记录来源。
+- TILES 按目录名列出网格索引、机械位置 MECHANICAL_POSITION_PX、中心平移 CORRECTION_XY_PX 和 CORRECTION_Z_PX，以及绕 Z 转角 ROTATION_DEG。角度以画面顺时针为正。三维坐标由 LOCAL_TO_OUTPUT_XYZ 变换到大画布。如果记录包含 GEOMETRY_CORRECTION，先在块的局部坐标应用该校正，再应用矩阵。OUTPUT_ORIGIN_PX 是修正后的参考原点，已扣除大画布起点。
 
 保留历史输出。旧离线切片方向与新坐标不同，缺少相应坐标版本时须从原始投影重新重建。手工补版本号会误标图像方向。
 

@@ -4,6 +4,7 @@
 #include <QString>
 #include <QVector>
 #include <atomic>
+#include <array>
 #include <functional>
 #include <opencv2/core.hpp>
 
@@ -73,6 +74,18 @@ struct MosaicPlan
 
 MosaicPlan makeMosaicPlan(const MosaicConfig &, int width, int height);
 cv::Vec3d mosaicVoxelOrigin(const QJsonObject &manifest, const QJsonObject &tile, const MosaicConfig &mapping);
+
+// XY is a disk, Z is an independent interval. Radius is a strict lower
+// bound because the boundary of the feather mask has zero weight.
+struct MosaicCoveragePlan
+{
+    double radiusThreshold = 0;
+    double maximumRadius = 0;
+    double zOverlap = 0;
+    bool hasXY = false, hasZ = false, repeatedPosition = false;
+};
+MosaicCoveragePlan mosaicCoveragePlan(const MosaicConfig &c, int width, int height);
+double mosaicCellRadius(const std::array<cv::Point2d,4> &cyclicCenters);
 
 using MosaicLog = std::function<void(const QString &)>;
 

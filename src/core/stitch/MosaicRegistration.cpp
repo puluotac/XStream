@@ -1,5 +1,5 @@
 #include "core/stitch/MosaicRegistration.h"
-#include "core/io/ImageFileIo.h"
+#include "core/stitch/MosaicGraph.h"
 
 #include <QElapsedTimer>
 #include <QFileInfo>
@@ -26,11 +26,6 @@ constexpr double minScore = .25;
 constexpr double robustScale = 1.3; // Huber transition in pixels
 constexpr double maxRotation = 2. * CV_PI / 180.;
 
-void checkStop(const std::atomic_bool &stop)
-{
-    if (stop.load()) throw std::runtime_error("Mosaic stopped by user.");
-}
-
 Point rotate(Point p, double theta)
 {
     const double c = std::cos(theta), s = std::sin(theta);
@@ -38,15 +33,6 @@ Point rotate(Point p, double theta)
 }
 
 Point xy(const DiskTile &tile) { return {tile.origin[0], tile.origin[1]}; }
-
-double percentile(std::vector<double> values, double fraction = .5)
-{
-    if (values.empty()) return 0;
-    std::sort(values.begin(), values.end());
-    const double pos = (values.size() - 1) * fraction;
-    const auto j = static_cast<size_t>(pos);
-    return values[j] + (values[std::min(j + 1, values.size() - 1)] - values[j]) * (pos - j);
-}
 
 struct Match
 {
@@ -136,14 +122,6 @@ bool matchPatch(const cv::Mat &a, const cv::Mat &b, Point pa, Point pb,
     if (second > best - .003) return false;
     match = {Point(ca)-center, Point(cb)-center+Point(x+dx-s.search,y+dy-s.search), best, sample};
     return true;
-}
-
-cv::Mat readPlane(const DiskTile &tile, int k, int w)
-{
-    const auto image = readImageFile(tile.files[k]);
-    if (image.type()!=CV_32FC1 || image.size()!=cv::Size(w,w) || !cv::checkRange(image))
-        throw std::runtime_error(("Invalid float32 registration slice: " + tile.files[k]).toStdString());
-    return image;
 }
 
 void sampleEdge(Edge &edge, const DiskTile &a, const DiskTile &b, int w, const Sampling &s,
@@ -237,51 +215,8 @@ void filterEdge(Edge &edge, int width)
 
 // One 3x3 block per tile and per measured neighbour. Rotations are optimized
 // in units of displacement at the detector radius for numerical conditioning.
-struct Link { int i, j; Mat cross; };
+using Link = GraphLink<3>;
 using Field = std::vector<Vec>;
-
-double dot(const Field &x, const Field &y)
-{
-    double total = 0;
-    for (size_t i=0; i<x.size(); ++i) total += x[i].dot(y[i]);
-    return total;
-}
-
-Field solveNormal(const std::vector<Mat> &diag, const std::vector<Link> &links,
-                  const Field &rhs, const std::atomic_bool &stop)
-{
-    const size_t n = diag.size();
-    std::vector<Mat> inverse(n);
-    Field delta(n), r=rhs, d(n), q(n);
-    for (size_t i=0; i<n; ++i) {
-        inverse[i] = diag[i].inv(cv::DECOMP_CHOLESKY);
-        d[i] = inverse[i]*r[i];
-    }
-    double rho = dot(r,d);
-    const double limit = std::max(1e-20, rho*1e-18);
-    for (size_t iter=0; iter<6*n+20 && rho>limit; ++iter)
-    {
-        checkStop(stop);
-        for (size_t i=0; i<n; ++i) q[i] = diag[i]*d[i];
-        for (const auto &link : links) {
-            q[link.i] += link.cross*d[link.j];
-            q[link.j] += link.cross.t()*d[link.i];
-        }
-        const double denom = dot(d,q);
-        if (!(denom>0)) throw std::runtime_error("Mosaic normal matrix is singular.");
-        const double alpha = rho/denom;
-        for (size_t i=0; i<n; ++i) {
-            delta[i] += d[i]*alpha;
-            r[i] -= q[i]*alpha;
-            q[i] = inverse[i]*r[i];
-        }
-        const double next = dot(r,q);
-        for (size_t i=0; i<n; ++i) d[i] = q[i] + d[i]*(next/rho);
-        rho = next;
-    }
-    if (!(rho<=limit)) throw std::runtime_error("Mosaic rigid solver did not converge.");
-    return delta;
-}
 
 using PoseList = QVector<Correction>;
 using Jacobian = cv::Matx<double,2,3>;
@@ -289,22 +224,6 @@ Jacobian jacobian(Point p, double scale)
 {
     return {1.,0.,-p.y/scale, 0.,1.,p.x/scale};
 }
-
-struct Components
-{
-    std::vector<int> root;
-    explicit Components(int n) : root(n) { std::iota(root.begin(),root.end(),0); }
-    int find(int i)
-    {
-        while (root[i]!=i) { root[i]=root[root[i]]; i=root[i]; }
-        return i;
-    }
-    void join(int i, int j)
-    {
-        i=find(i); j=find(j);
-        root[std::max(i,j)]=std::min(i,j);
-    }
-};
 
 double errorAt(const Match &m, const Point &delta, const Correction &a, const Correction &b)
 {
