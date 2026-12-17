@@ -304,10 +304,10 @@ void ReconstructionWorker::process()
 {
     try
     {
-        appendReconDebug(QStringLiteral("worker process enter method=%1 stripe=%2 level=%3")
+        appendReconDebug(QStringLiteral("worker process enter method=%1 ring=%2 strengthPercent=%3")
             .arg(toString(config_.io.reconMethod))
             .arg(config_.stripe.enable)
-            .arg(config_.stripe.level));
+            .arg(config_.stripe.strengthPercent));
         beginReconstructionRecord(config_);
         const auto finishStopped = [this]() {
             finishReconstructionRecord(config_, "cancelled", "User stopped reconstruction.");
@@ -353,6 +353,11 @@ void ReconstructionWorker::process()
             return;
         }
 
+        if (config_.stripe.enable)
+        {
+            config_.stripe.enable = false;
+            emit logMessage(QStringLiteral("Ring removal skipped for RealTimeFBP. It requires full sinograms in an offline reconstruction."));
+        }
         if (runtimeCache_ == nullptr)
         {
             throw std::runtime_error("Runtime cache is unavailable.");

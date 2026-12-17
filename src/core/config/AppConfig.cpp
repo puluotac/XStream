@@ -6,6 +6,7 @@
 #include <QJsonParseError>
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <type_traits>
 
@@ -47,6 +48,25 @@ T readValue(const QJsonObject& object, const char* key, const T& fallback)
 
 } // namespace
 
+StripeConfig StripeConfig::fromJsonObject(const QJsonObject& object)
+{
+    StripeConfig cfg;
+    // Never interpret a wavelet sigma or a missing job setting as a new request.
+    if (object.value("METHOD").toString().compare(method, Qt::CaseInsensitive) != 0)
+        return cfg;
+    cfg.enable = object.value("ENABLE").toBool(false);
+    cfg.strengthPercent = std::clamp(object.value("STRENGTH_PERCENT").toInt(cfg.strengthPercent), 0, 100);
+    const double sigma = object.value("SIGMA_PX").toDouble(cfg.sigma);
+    if (std::isfinite(sigma))
+        cfg.sigma = static_cast<float>(std::clamp(sigma, double(minSigma), double(maxSigma)));
+    return cfg;
+}
+
+QJsonObject StripeConfig::toJsonObject() const
+{
+    return {{"ENABLE", enable}, {"METHOD", method}, {"STRENGTH_PERCENT", strengthPercent}, {"SIGMA_PX", sigma}};
+}
+
 AppConfig AppConfig::defaults()
 {
     return {};
@@ -71,23 +91,7 @@ AppConfig AppConfig::fromJsonObject(const QJsonObject& object)
     cfg.phase.pixelSizeUm = readValue(phaseObj, "PIXEL_SIZE_UM", cfg.phase.pixelSizeUm);
     cfg.phase.alphaRatio = readValue(phaseObj, "ALPHA_RATIO", cfg.phase.alphaRatio);
 
-    const auto stripeObj = object.value("STRIPE").toObject();
-    cfg.stripe.enable = readValue(stripeObj, "ENABLE", cfg.stripe.enable);
-    cfg.stripe.method = readValue(stripeObj, "METHOD", cfg.stripe.method).toUpper();
-    if (cfg.stripe.method.isEmpty())
-    {
-        cfg.stripe.method = QStringLiteral("FW");
-    }
-    cfg.stripe.level = std::clamp(readValue(stripeObj, "LEVEL", cfg.stripe.level), 0, 20);
-    cfg.stripe.waveletName = readValue(stripeObj, "WNAME", cfg.stripe.waveletName);
-    if (cfg.stripe.waveletName.isEmpty())
-    {
-        cfg.stripe.waveletName = QStringLiteral("db5");
-    }
-    cfg.stripe.sigma = std::max(0.01f, readValue(stripeObj, "SIGMA", cfg.stripe.sigma));
-    cfg.stripe.pad = readValue(stripeObj, "PAD", cfg.stripe.pad);
-    cfg.stripe.chunk = std::clamp(readValue(stripeObj, "NCHUNK", cfg.stripe.chunk), 1, 1024);
-    cfg.stripe.enable = false;
+    cfg.stripe = StripeConfig::fromJsonObject(object.value("STRIPE").toObject());
 
     const auto preprocessObj = object.value("PREPROCESS").toObject();
     cfg.preprocess.method = PreprocessMethod::Log;
@@ -330,15 +334,7 @@ QJsonObject AppConfig::toJsonObject() const
     phaseObj["ALPHA_RATIO"] = phase.alphaRatio;
     root["PHASE"] = phaseObj;
 
-    QJsonObject stripeObj;
-    stripeObj["ENABLE"] = false;
-    stripeObj["METHOD"] = stripe.method.isEmpty() ? QStringLiteral("FW") : stripe.method;
-    stripeObj["LEVEL"] = stripe.level;
-    stripeObj["WNAME"] = stripe.waveletName.isEmpty() ? QStringLiteral("db5") : stripe.waveletName;
-    stripeObj["SIGMA"] = stripe.sigma;
-    stripeObj["PAD"] = stripe.pad;
-    stripeObj["NCHUNK"] = stripe.chunk;
-    root["STRIPE"] = stripeObj;
+    root["STRIPE"] = stripe.toJsonObject();
 
     QJsonObject preprocessObj;
     preprocessObj["TAPER_WIDTH"] = preprocess.taperWidth;

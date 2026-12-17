@@ -28,6 +28,10 @@ inline void updateReconstructionRecord(const QString &path, const QJsonObject &p
         record = doc.object();
         existing.close();
     }
+    // A retry must not inherit a previous run's correction plan. Leave
+    // records without ring removal unchanged, including Mosaic tile jobs.
+    if (patch.contains("STARTED_AT") && patch.value("STATUS").toString() == "running")
+        record.remove("RING_REMOVAL");
     for (auto i = patch.begin(); i != patch.end(); ++i) record[i.key()] = i.value();
     record["TYPE"] = "CT_STREAM_RECON_JOB";
     record["VERSION"] = 2;

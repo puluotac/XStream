@@ -287,7 +287,8 @@ int main()
     if (roundTrip.compute.batchSize != defaults.compute.batchSize
         || roundTrip.compute.zChunkSize != defaults.compute.zChunkSize
         || roundTrip.compute.gpuIndex != defaults.compute.gpuIndex
-        || roundTrip.stripe.method != defaults.stripe.method
+        || roundTrip.stripe.sigma != defaults.stripe.sigma
+        || roundTrip.stripe.strengthPercent != defaults.stripe.strengthPercent
         || roundTrip.stripe.enable != defaults.stripe.enable)
     {
         std::cerr << "Compute config round-trip mismatch\n";
@@ -334,7 +335,7 @@ int main()
     sessionConfig.phase.enable = true;
     sessionConfig.phase.energyKev = 18.0f;
     sessionConfig.stripe.enable = true;
-    sessionConfig.stripe.level = 1;
+    sessionConfig.stripe.strengthPercent = 78;
     sessionConfig.stripe.sigma = 2.5f;
     sessionConfig.compute.batchSize = 32;
     sessionConfig.cameraUi.exposureValue = 123.0;
@@ -406,8 +407,8 @@ int main()
 
     if (!loadedConfig.phase.enable
         || loadedConfig.compute.batchSize != sessionConfig.compute.batchSize
-        || loadedConfig.stripe.enable
-        || loadedConfig.stripe.level != sessionConfig.stripe.level
+        || !loadedConfig.stripe.enable
+        || loadedConfig.stripe.strengthPercent != sessionConfig.stripe.strengthPercent
         || std::abs(loadedConfig.stripe.sigma - sessionConfig.stripe.sigma) > 1e-6f
         || loadedConfig.io.watchDir != sessionConfig.io.watchDir
         || std::abs(loadedConfig.geometry.corShift - sessionConfig.geometry.corShift) > 1e-6f
@@ -641,9 +642,13 @@ int main()
         std::cerr << "Legacy motor config base speed compatibility failed\n";
         return 24;
     }
-    if (cleanedDoc.object().value("STRIPE").toObject().value("ENABLE").toBool(false))
+    const auto ring = cleanedDoc.object().value("STRIPE").toObject();
+    if (!ring.value("ENABLE").toBool() || ring.value("METHOD").toString() != "GROUPED_COLUMN_V1"
+        || ring.value("STRENGTH_PERCENT").toInt() != 78 || ring.value("SIGMA_PX").toDouble() != 2.5
+        || ct::StripeConfig::fromJsonObject({{"ENABLE", true}, {"METHOD", "FW"}, {"SIGMA", 1}}).enable
+        || ct::StripeConfig::fromJsonObject({{"ENABLE", true}}).enable || defaults.stripe.enable)
     {
-        std::cerr << "Stripe config should be saved disabled during commissioning\n";
+        std::cerr << "Unexpected ring removal settings or unsafe legacy import\n";
         return 22;
     }
     if (!cleanedDoc.object().contains("CAMERA")

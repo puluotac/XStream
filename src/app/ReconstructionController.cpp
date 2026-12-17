@@ -65,10 +65,10 @@ void ReconstructionController::shutdown()
 void ReconstructionController::startReconstruction(const AppConfig& config)
 {
     appendReconDebug(QStringLiteral("startReconstruction raw enter"));
-    appendReconDebug(QStringLiteral("startReconstruction enter method=%1 stripe=%2 level=%3 z=%4 batch=%5 watch=%6 save=%7")
+    appendReconDebug(QStringLiteral("startReconstruction enter method=%1 ring=%2 strengthPercent=%3 z=%4 batch=%5 watch=%6 save=%7")
         .arg(toString(config.io.reconMethod))
         .arg(config.stripe.enable)
-        .arg(config.stripe.level)
+        .arg(config.stripe.strengthPercent)
         .arg(config.compute.zChunkSize)
         .arg(config.compute.batchSize)
         .arg(config.io.watchDir)

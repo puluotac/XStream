@@ -8,6 +8,35 @@
 namespace
 {
 
+__global__ void ringProfileMeansKernel(const float* __restrict__ sino, float* __restrict__ means,
+    int angleCount, int width, int first, int count, int sectors)
+{
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    if (x >= width) return;
+    const int sector = blockIdx.y;
+    const int z = blockIdx.z;
+    const int extra = count % sectors;
+    const int start = first + sector * (count / sectors) + min(sector, extra);
+    const int length = count / sectors + (sector < extra);
+    const float* in = sino + (static_cast<size_t>(z) * angleCount + start) * width + x;
+    // With Paganin the residual bias can be < 1e-4 on top of a much larger DC.
+    double sum = 0.0;
+    for (int a = 0; a < length; ++a)
+        sum += in[static_cast<size_t>(a) * width];
+    means[(static_cast<size_t>(z) * sectors + sector) * width + x] = static_cast<float>(sum / length);
+}
+
+__global__ void subtractRingBiasKernel(float* __restrict__ sino, const float* __restrict__ bias,
+    int angleCount, int width, int first, int count)
+{
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    if (x >= width) return;
+    const size_t z = blockIdx.z;
+    const float delta = bias[z * width + x];
+    for (int a = blockIdx.y; a < count; a += gridDim.y)
+        sino[(z * angleCount + first + a) * width + x] -= delta;
+}
+
 __global__ void offlineFbpBackprojectionKernel(
     const float* __restrict__ sino,
     const float2* __restrict__ geom,
@@ -81,6 +110,20 @@ __global__ void convertFloatVolumeToUint16Kernel(
 
 namespace ct
 {
+
+void launchRingProfileMeans(const float* sino, float* means, int zCount, int angleCount,
+    int width, int first, int count, int sectors, cudaStream_t stream)
+{
+    const dim3 grid((width + 127) / 128, sectors, zCount);
+    ringProfileMeansKernel<<<grid, 128, 0, stream>>>(sino, means, angleCount, width, first, count, sectors);
+}
+
+void launchSubtractRingBias(float* sino, const float* bias, int zCount, int angleCount,
+    int width, int first, int count, cudaStream_t stream)
+{
+    const dim3 grid((width + 255) / 256, count < 4096 ? count : 4096, zCount);
+    subtractRingBiasKernel<<<grid, 256, 0, stream>>>(sino, bias, angleCount, width, first, count);
+}
 
 void launchOfflineFbpBackprojection(const float* sinoSpatial, const float2* geom,
     int angleCount, int detectorWidth, int volW, int zChunkHeight, float corShift, float* outVolume,

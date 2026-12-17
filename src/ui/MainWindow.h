@@ -457,7 +457,7 @@ private:
     QDoubleSpinBox* pixelSpin_ = nullptr;
     QDoubleSpinBox* alphaSpin_ = nullptr;
     QCheckBox* stripeEnableCheck_ = nullptr;
-    QSpinBox* stripeLevelSpin_ = nullptr;
+    QSpinBox* stripeStrengthSpin_ = nullptr;
     QDoubleSpinBox* stripeSigmaSpin_ = nullptr;
     QSpinBox* taperSpin_ = nullptr;
     QSpinBox* flatGapSpin_ = nullptr;

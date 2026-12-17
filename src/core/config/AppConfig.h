@@ -66,13 +66,16 @@ struct PhaseConfig
 
 struct StripeConfig
 {
+    // A pre-V1 "FW" record used different controls and was always disabled.
+    static constexpr char method[] = "GROUPED_COLUMN_V1";
+    static constexpr float minSigma = 1.0f;
+    static constexpr float maxSigma = 12.0f;
     bool enable = false;
-    QString method = "FW";
-    int level = 0;
-    QString waveletName = "db5";
-    float sigma = 2.0f;
-    bool pad = true;
-    int chunk = 16;
+    int strengthPercent = 95;
+    float sigma = 5.0f;
+
+    static StripeConfig fromJsonObject(const QJsonObject& object);
+    QJsonObject toJsonObject() const;
 };
 
 struct FlatGroupConfig

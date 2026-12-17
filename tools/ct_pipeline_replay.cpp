@@ -208,15 +208,7 @@ QJsonObject appConfigToJobObject(const ct::AppConfig& cfg)
     phase["ALPHA_RATIO"] = cfg.phase.alphaRatio;
     job["PHASE"] = phase;
 
-    QJsonObject stripe;
-    stripe["ENABLE"] = cfg.stripe.enable;
-    stripe["METHOD"] = cfg.stripe.method.isEmpty() ? QStringLiteral("FW") : cfg.stripe.method;
-    stripe["LEVEL"] = cfg.stripe.level;
-    stripe["WNAME"] = cfg.stripe.waveletName.isEmpty() ? QStringLiteral("db5") : cfg.stripe.waveletName;
-    stripe["SIGMA"] = cfg.stripe.sigma;
-    stripe["PAD"] = cfg.stripe.pad;
-    stripe["NCHUNK"] = cfg.stripe.chunk;
-    job["STRIPE"] = stripe;
+    job["STRIPE"] = cfg.stripe.toJsonObject();
 
     QJsonObject preprocess;
     preprocess["TAPER_WIDTH"] = cfg.preprocess.taperWidth;
@@ -273,25 +265,8 @@ void applyJobObjectToConfig(const QJsonObject& job, ct::AppConfig& cfg)
     cfg.phase.pixelSizeUm = static_cast<float>(phase.value(QStringLiteral("PIXEL_SIZE_UM")).toDouble(cfg.phase.pixelSizeUm));
     cfg.phase.alphaRatio = static_cast<float>(phase.value(QStringLiteral("ALPHA_RATIO")).toDouble(cfg.phase.alphaRatio));
 
-    const QJsonObject stripe = job.value(QStringLiteral("STRIPE")).toObject();
-    if (!stripe.isEmpty())
-    {
-        cfg.stripe.enable = stripe.value(QStringLiteral("ENABLE")).toBool(cfg.stripe.enable);
-        cfg.stripe.method = stripe.value(QStringLiteral("METHOD")).toString(cfg.stripe.method).toUpper();
-        if (cfg.stripe.method.isEmpty())
-        {
-            cfg.stripe.method = QStringLiteral("FW");
-        }
-        cfg.stripe.level = std::clamp(stripe.value(QStringLiteral("LEVEL")).toInt(cfg.stripe.level), 0, 20);
-        cfg.stripe.waveletName = stripe.value(QStringLiteral("WNAME")).toString(cfg.stripe.waveletName);
-        if (cfg.stripe.waveletName.isEmpty())
-        {
-            cfg.stripe.waveletName = QStringLiteral("db5");
-        }
-        cfg.stripe.sigma = std::max(0.01f, static_cast<float>(stripe.value(QStringLiteral("SIGMA")).toDouble(cfg.stripe.sigma)));
-        cfg.stripe.pad = stripe.value(QStringLiteral("PAD")).toBool(cfg.stripe.pad);
-        cfg.stripe.chunk = std::clamp(stripe.value(QStringLiteral("NCHUNK")).toInt(cfg.stripe.chunk), 1, 1024);
-    }
+    const auto stripeSource = job.contains("STRIPE") ? job : job.value("RECON_CONFIG").toObject();
+    cfg.stripe = ct::StripeConfig::fromJsonObject(stripeSource.value("STRIPE").toObject());
 
     const QJsonObject preprocess = job.value(QStringLiteral("PREPROCESS")).toObject();
     cfg.preprocess.taperWidth = preprocess.value(QStringLiteral("TAPER_WIDTH")).toInt(cfg.preprocess.taperWidth);
@@ -508,7 +483,8 @@ QJsonObject buildPendingJob(const SourceDataset& dataset, const QString& targetP
 {
     Q_UNUSED(writerThreads);
     ct::AppConfig cfg = ct::AppConfig::defaults();
-    applyJobObjectToConfig(dataset.job, cfg);
+    const auto settings = dataset.job.value("SETTINGS").toObject();
+    applyJobObjectToConfig(settings.isEmpty() ? dataset.job : settings, cfg);
     cfg.io.reconMethod = cfg.io.reconMethod == ct::ReconMethod::RealTimeFBP ? ct::ReconMethod::OfflineFBP : cfg.io.reconMethod;
     cfg.io.watchDir = targetProjectionDir;
     cfg.io.saveDir = targetOutputDir;

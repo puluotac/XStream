@@ -27,6 +27,7 @@ ctest --test-dir build/vs2022-release --output-on-failure -C Release
 - Real-time FBP path with CPU full volume + GPU slab processing.
 - Offline FBP with a temporary projection store on disk and GPU reconstruction in Z chunks.
 - Flat/dark correction, optional Paganin phase retrieval, edge extension and FFT-based COR.
+- Optional [single-scan ring removal](docs/single_ct_ring_removal.md) for step and fly OfflineFBP jobs, with flat-group-aware correction and a per-run record.
 - Kinetix/PVCAM capture and live preview controls.
 - Kohzu ARIES motor UI for sample and detector axes.
 - Concurrent TIFF output with a configurable writer count. Ordinary CT defaults to 16-bit output.

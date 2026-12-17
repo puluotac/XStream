@@ -109,6 +109,8 @@ add_library(ct_workstation_core STATIC
     src/core/stitch/Mosaic.cpp
     src/core/config/AppConfig.h
     src/core/config/AppConfig.cpp
+    src/core/recon/RingRemoval.h
+    src/core/recon/RingRemoval.cpp
     src/core/common/GeometryVectorGenerator.h
     src/core/common/SliceGeometry.h
     src/core/io/ReconstructionRecord.h
@@ -257,6 +259,11 @@ target_link_libraries(ct_workstation_tests
 )
 
 add_test(NAME ct_workstation_tests COMMAND ct_workstation_tests)
+
+add_executable(ct_ring_removal_tests tests/ring_removal_tests.cpp)
+target_link_libraries(ct_ring_removal_tests PRIVATE ct_workstation_core Qt6::Core)
+add_test(NAME ct_ring_removal_tests COMMAND ct_ring_removal_tests)
+set_tests_properties(ct_ring_removal_tests PROPERTIES TIMEOUT 90)
 
 add_executable(ct_reconstruct_headless
     tools/ct_reconstruct_headless.cpp

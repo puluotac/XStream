@@ -424,6 +424,7 @@ void MainWindow::advanceMosaicFormalPositioning()
     // otherwise tile brightness and the registration core are not comparable.
     mosaicSnapshot_.preprocess.edgeExtendPx = 256;
     mosaicSnapshot_.preprocess.taperWidth = 0;
+    mosaicSnapshot_.stripe.enable = false; // Keep automatic Mosaic tiles on the validated baseline.
     QJsonObject tile{{"INDEX", tileLinear + 1}, {"IX", colOrder}, {"IY", rowOrder}, {"IZ", mosaicFormalZIndex_}, {"R_DIRECTION", mosaicFormalTileReverse_ ? "reverse" : "forward"}, {"MOTOR_START_ANGLE_DEG", ctBeginningAngleSpin_->value() + (mosaicFormalTileReverse_ ? 180.0 : 0.0)}, {"LOGICAL_BEGINNING_ANGLE_DEG", ctBeginningAngleSpin_->value()}, {"X0_UM", motorAxes_["X0"].currentValue}, {"X90_UM", motorAxes_["X90"].currentValue}, {"Z_UM", motorAxes_["Z"].currentValue}, {"DIRECTORY", QFileInfo(tileDir).fileName()}, {"ACTUAL_CONTROLLER_UM", QJsonObject{{"X0", motorAxes_["X0"].currentValue}, {"X90", motorAxes_["X90"].currentValue}, {"Z", motorAxes_["Z"].currentValue}}}}; mosaicFormalTiles_.append(tile); if (!writeMosaicPreviewManifest(false)) return;
     if (qEnvironmentVariableIsSet("CT_UI_SMOKE") && qEnvironmentVariableIsSet("CT_MOSAIC_ACQUISITION_TEST")) {
         ctSettings_ = {};ctSettings_.savePath=tileDir;ctSettings_.reconConfig=mosaicSnapshot_;
@@ -713,6 +714,7 @@ void MainWindow::runMosaicAcquisitionSmoke()
         scroll->grab().save(QDir(root).filePath("formal_controls.png"));
     }
     alphaSpin_->setValue(37);energySpin_->setValue(15.1);distanceSpin_->setValue(0.12);
+    stripeEnableCheck_->setChecked(true); // A single-scan option must not affect automatic Mosaic tiles.
     mosaicSnapshot_=configFromUi();
     alphaSpin_->setValue(93);energySpin_->setValue(18.54);distanceSpin_->setValue(0.05); // Later UI edits must not change frozen jobs.
     cameraWarmOpenComplete_=true;cameraWarmOpenCompletedMs_=0;
@@ -756,6 +758,7 @@ void MainWindow::runMosaicAcquisitionSmoke()
             const auto settings=job.value("SETTINGS").toObject();const auto phase=settings.value("PHASE").toObject();
             ok=ok&&job.value("PROJECTION_DIR").toString()==tileDir&&job.value("OUTPUT_DIR").toString()==QDir(tileDir).filePath("Recon")
                 &&settings.value("GEOMETRY").toObject().value("COR_AUTO").toBool()
+                &&!settings.value("STRIPE").toObject().value("ENABLE").toBool(true)
                 &&settings.value("IO").toObject().value("SAVE_DEPTH").toString()==toString(SaveDepth::Bit32)
                 &&job.value("STATUS").toString()==((qEnvironmentVariableIsSet("CT_MOSAIC_TEST_RECON_FAIL")&&i==0)?"failed":"done")&&phase.value("ALPHA_RATIO").toDouble()==37
                 &&std::abs(phase.value("ENERGY_KEV").toDouble()-15.1)<1e-5&&std::abs(phase.value("DISTANCE_M").toDouble()-0.12)<1e-5;

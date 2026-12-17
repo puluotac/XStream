@@ -7,9 +7,9 @@
 #include "core/preprocess/ImageNormalizer.h"
 #include "core/preprocess/PaganinProcessor.h"
 #include "core/recon/GpuProjectionBatch.h"
+#include "core/recon/RingRemoval.h"
 #include "cuda/offline_tomo_kernels.h"
 #include "cuda/preprocess_kernels.h"
-#include "cuda/stripe_removal_kernels.h"
 
 #include <QDir>
 #include <QElapsedTimer>
@@ -1162,7 +1162,7 @@ int nearestFlatGroupIndex(const std::vector<ResolvedFlatGroup>& groups, int proj
 }
 
 void preprocessAllProjections(AppConfig& config, FileProjectionSource& source, const cv::Mat& flat, const cv::Mat& dark,
-    ProjectionStore& projectionStore, std::atomic_bool& stopRequested,
+    ProjectionStore& projectionStore, std::vector<int>& flatByAngle, std::atomic_bool& stopRequested,
     const OfflineTomoReconstruction::LogCallback& log,
     const OfflineTomoReconstruction::ProgressCallback& progress)
 {
@@ -1182,6 +1182,14 @@ void preprocessAllProjections(AppConfig& config, FileProjectionSource& source, c
         throw std::runtime_error("Failed to allocate offline preprocessing batch buffers.");
     }
     std::vector<ResolvedFlatGroup> flatGroups = loadResolvedFlatGroups(source, config, dark, stopRequested, log);
+    if (config.stripe.enable)
+    {
+        // Use the actual manifest/job/inferred flat groups for the execution record.
+        config.preprocess.flatGroups.clear();
+        for (const auto& g : flatGroups)
+            config.preprocess.flatGroups.append(FlatGroupConfig{g.label, g.afterProjectionCount, g.firstFlatIndex, g.flatCount});
+        flatByAngle.assign(angleCount, -1);
+    }
     if (flatGroups.empty() && (config.io.correctionMode == CorrectionMode::Flat || config.io.correctionMode == CorrectionMode::FlatDark))
     {
         throw std::runtime_error("Flat correction requested but no flat groups were resolved.");
@@ -1252,6 +1260,11 @@ void preprocessAllProjections(AppConfig& config, FileProjectionSource& source, c
                         throw std::runtime_error("Offline flat/dark correction has no flat group for projection batch.");
                     }
                     const int segmentCount = localAngle - segmentStart;
+                    // Keep exactly the correction's 1-based nearest-flat tie break,
+                    // including switches that land inside an input batch.
+                    if (config.stripe.enable)
+                        for (int i = segmentStart; i < localAngle; ++i)
+                            flatByAngle.at(inputBatch.logicalIndices[i]) = currentGroupIndex;
                     if (!ImageNormalizer::applyCorrectionRange(gpuBatch, segmentStart, segmentCount,
                             flatGroups[static_cast<size_t>(currentGroupIndex)].correctionImages,
                             config.io.correctionMode, stream))
@@ -1398,205 +1411,41 @@ cv::Mat makePreviewSliceFromChunk(const std::vector<uint16_t>& chunk, int zCount
     return slice;
 }
 
-void applyStripeRemovalFwIfEnabled(const AppConfig& config, float* deviceSino,
-    int zCount, int angleCount, int width, cudaStream_t stream,
+std::vector<ring::Range> prepareRingRemoval(AppConfig& config, const std::vector<int>& flatByAngle,
     const OfflineTomoReconstruction::LogCallback& log)
 {
+    if (!config.stripe.enable) return {};
+    const auto ranges = ring::flatRanges(flatByAngle);
+    int eligible = 0;
+    QJsonArray segments;
+    for (const auto& r : ranges)
+    {
+        const bool apply = r.eligible() && config.stripe.strengthPercent > 0;
+        if (apply) eligible += r.count;
+        segments.append(QJsonObject{{"FIRST_PROJECTION", r.first + 1}, {"COUNT", r.count},
+            {"FLAT_GROUP", r.flatGroup + 1}, {"APPLIED", apply}});
+    }
+    const QString reason = config.stripe.strengthPercent == 0 ? QStringLiteral("zero strength")
+        : eligible == 0 ? QStringLiteral("insufficient projection count per segment") : QString();
+    config.stripe.enable = eligible > 0;
+    updateReconstructionRecord(reconstructionRecordPath(config), {{"RING_REMOVAL", QJsonObject{
+        {"METHOD", StripeConfig::method}, {"ESTIMATOR", "GUARDED_MULTISCALE"}, {"MIN_ANGLES", ring::minimumAngles},
+        {"APPLIED_ANGLES", eligible}, {"SEGMENTS", segments}, {"SKIP_REASON", reason}}}});
     if (!config.stripe.enable)
     {
-        return;
+        log(QStringLiteral("Ring removal skipped: %1 (minimum %2 projections per segment).")
+            .arg(reason).arg(ring::minimumAngles));
+        return {};
     }
-
-    if (config.stripe.method.compare(QStringLiteral("FW"), Qt::CaseInsensitive) != 0)
-    {
-        log(QStringLiteral("Stripe removal method '%1' is not implemented in C++; using FW db5.")
-            .arg(config.stripe.method));
-    }
-
-    const int sliceChunk = std::clamp(config.stripe.chunk, 1, std::max(1, zCount));
-    const float sigma = std::max(0.01f, config.stripe.sigma);
-    const int autoLevel = static_cast<int>(std::ceil(std::log2(static_cast<double>(std::max({ zCount, angleCount, width })))));
-    const int requestedLevel = config.stripe.level > 0 ? config.stripe.level : std::min(autoLevel, 4);
-    const int level = std::clamp(requestedLevel, 1, 20);
-    const int paddedAngleCount = config.stripe.pad ? (angleCount + angleCount / 8) : angleCount;
-    const int angleShift = (paddedAngleCount - angleCount) / 2;
-
-    DeviceFloatBuffer current;
-    DeviceFloatBuffer nextApprox;
-    DeviceFloatBuffer tempA;
-    DeviceFloatBuffer tempD;
-    DeviceFloatBuffer horiz;
-    DeviceFloatBuffer low;
-    DeviceFloatBuffer work;
-    DeviceComplexBuffer spectrum;
-    const size_t fullCount = static_cast<size_t>(sliceChunk) * paddedAngleCount * width;
-    if (!current.allocate(fullCount) || !nextApprox.allocate(fullCount)
-        || !tempA.allocate(fullCount) || !tempD.allocate(fullCount)
-        || !horiz.allocate(fullCount) || !low.allocate(fullCount)
-        || !work.allocate(fullCount))
-    {
-        throw std::runtime_error("Failed to allocate FW stripe removal GPU buffers.");
-    }
-
-    struct FwLevel
-    {
-        int angleLen = 0;
-        int widthLen = 0;
-        int angleCoeffLen = 0;
-        int widthCoeffLen = 0;
-        DeviceFloatBuffer cH;
-        DeviceFloatBuffer cV;
-        DeviceFloatBuffer cD;
-    };
-
-    const QString stripeMessage = QStringLiteral("FW stripe removal running: z=%1, angles=%2, width=%3, level=%4, sliceChunk=%5, sigma=%6.")
-        .arg(zCount)
-        .arg(angleCount)
-        .arg(width)
-        .arg(level)
-        .arg(sliceChunk)
-        .arg(sigma, 0, 'g', 6);
-    log(stripeMessage);
-    appendReconDebug(stripeMessage);
-
-    for (int zOffset = 0; zOffset < zCount; zOffset += sliceChunk)
-    {
-        const int currZ = std::min(sliceChunk, zCount - zOffset);
-        appendReconDebug(QStringLiteral("FW stripe zOffset=%1 currZ=%2").arg(zOffset).arg(currZ));
-        float* currSino = deviceSino + static_cast<size_t>(zOffset) * angleCount * width;
-        if (!launchPadStripeInput(currSino, current.ptr(), currZ, angleCount, paddedAngleCount,
-                width, angleShift, stream))
-        {
-            throw std::runtime_error("FW stripe pad input failed.");
-        }
-
-        std::vector<FwLevel> levels;
-        levels.reserve(static_cast<size_t>(level));
-        int currentAngleLen = paddedAngleCount;
-        int currentWidthLen = width;
-        float* currentPtr = current.ptr();
-        for (int lev = 0; lev < level; ++lev)
-        {
-            const int angleCoeffLen = (currentAngleLen + 9) / 2;
-            const int anglePaddedLen = angleCoeffLen * 2;
-            const int widthCoeffLen = (currentWidthLen + 9) / 2;
-            const int widthPaddedLen = widthCoeffLen * 2;
-            FwLevel fw;
-            fw.angleLen = currentAngleLen;
-            fw.widthLen = currentWidthLen;
-            fw.angleCoeffLen = angleCoeffLen;
-            fw.widthCoeffLen = widthCoeffLen;
-            const size_t bandCount = static_cast<size_t>(currZ) * angleCoeffLen * widthCoeffLen;
-            if (!fw.cH.allocate(bandCount) || !fw.cV.allocate(bandCount) || !fw.cD.allocate(bandCount))
-            {
-                throw std::runtime_error("Failed to allocate FW stripe wavelet bands.");
-            }
-            if (!launchDwtAxis1Db5(currentPtr, tempA.ptr(), tempD.ptr(),
-                    currZ, currentAngleLen, currentWidthLen, angleCoeffLen, anglePaddedLen, stream))
-            {
-                throw std::runtime_error("FW stripe DWT axis-angle failed.");
-            }
-            if (!launchDwtAxis2Db5(tempA.ptr(), nextApprox.ptr(), fw.cV.ptr(),
-                    currZ, angleCoeffLen, currentWidthLen, widthCoeffLen, widthPaddedLen, stream))
-            {
-                throw std::runtime_error("FW stripe DWT low detector failed.");
-            }
-            if (!launchDwtAxis2Db5(tempD.ptr(), fw.cH.ptr(), fw.cD.ptr(),
-                    currZ, angleCoeffLen, currentWidthLen, widthCoeffLen, widthPaddedLen, stream))
-            {
-                throw std::runtime_error("FW stripe DWT high detector failed.");
-            }
-            levels.push_back(std::move(fw));
-            std::swap(current, nextApprox);
-            currentPtr = current.ptr();
-            currentAngleLen = angleCoeffLen;
-            currentWidthLen = widthCoeffLen;
-            if (currentAngleLen <= 1 || currentWidthLen <= 1)
-            {
-                break;
-            }
-        }
-
-        for (FwLevel& fw : levels)
-        {
-            const int spectrumLength = fw.angleCoeffLen / 2 + 1;
-            const int vectorCount = currZ * fw.widthCoeffLen;
-            const size_t spectrumCount = static_cast<size_t>(vectorCount) * spectrumLength;
-            if (!spectrum.ensureCapacity(spectrumCount))
-            {
-                throw std::runtime_error("Failed to allocate FW stripe spectrum buffer.");
-            }
-            if (!launchPackSinogramColumnsForStripe(fw.cV.ptr(), work.ptr(),
-                    currZ, fw.angleCoeffLen, fw.widthCoeffLen, stream))
-            {
-                throw std::runtime_error("FW stripe pack vertical detail failed.");
-            }
-
-            CufftHandle r2cPlan;
-            CufftHandle c2rPlan;
-            int n[1] = { fw.angleCoeffLen };
-            int inembed[1] = { fw.angleCoeffLen };
-            int onembed[1] = { spectrumLength };
-            ensureCufft(cufftPlanMany(r2cPlan.out(), 1, n,
-                inembed, 1, fw.angleCoeffLen,
-                onembed, 1, spectrumLength,
-                CUFFT_R2C, vectorCount), "FW stripe vertical detail R2C plan");
-            ensureCufft(cufftPlanMany(c2rPlan.out(), 1, n,
-                onembed, 1, spectrumLength,
-                inembed, 1, fw.angleCoeffLen,
-                CUFFT_C2R, vectorCount), "FW stripe vertical detail C2R plan");
-            cufftSetStream(r2cPlan.get(), stream);
-            cufftSetStream(c2rPlan.get(), stream);
-            ensureCufft(cufftExecR2C(r2cPlan.get(),
-                reinterpret_cast<cufftReal*>(work.ptr()), spectrum.ptr()), "FW stripe vertical detail R2C");
-            if (!launchDampStripeSpectrum(spectrum.ptr(), vectorCount, spectrumLength,
-                    fw.angleCoeffLen, sigma, stream))
-            {
-                throw std::runtime_error("FW stripe vertical detail spectrum damping failed.");
-            }
-            ensureCufft(cufftExecC2R(c2rPlan.get(), spectrum.ptr(),
-                reinterpret_cast<cufftReal*>(work.ptr())), "FW stripe vertical detail C2R");
-            if (!launchUnpackSinogramColumnsForStripe(work.ptr(), fw.cV.ptr(),
-                    currZ, fw.angleCoeffLen, fw.widthCoeffLen, stream))
-            {
-                throw std::runtime_error("FW stripe unpack vertical detail failed.");
-            }
-        }
-
-        currentPtr = current.ptr();
-        for (int lev = static_cast<int>(levels.size()) - 1; lev >= 0; --lev)
-        {
-            FwLevel& fw = levels[static_cast<size_t>(lev)];
-            if (!launchIdwtAxis2Db5(fw.cH.ptr(), fw.cD.ptr(), horiz.ptr(),
-                    currZ, fw.angleCoeffLen, fw.widthCoeffLen, fw.widthLen, stream))
-            {
-                throw std::runtime_error("FW stripe IDWT detector high failed.");
-            }
-            if (!launchIdwtAxis2Db5(currentPtr, fw.cV.ptr(), low.ptr(),
-                    currZ, fw.angleCoeffLen, fw.widthCoeffLen, fw.widthLen, stream))
-            {
-                throw std::runtime_error("FW stripe IDWT detector low failed.");
-            }
-            if (!launchIdwtAxis1Db5(low.ptr(), horiz.ptr(), work.ptr(),
-                    currZ, fw.angleCoeffLen, fw.widthLen, fw.angleLen, stream))
-            {
-                throw std::runtime_error("FW stripe IDWT angle failed.");
-            }
-            std::swap(current, work);
-            currentPtr = current.ptr();
-        }
-
-        if (!launchCropStripeOutput(currentPtr, currSino, currZ, angleCount,
-                paddedAngleCount, width, angleShift, stream))
-        {
-            throw std::runtime_error("FW stripe crop output failed.");
-        }
-    }
-
-    ensureCuda(cudaStreamSynchronize(stream), "FW stripe removal sync");
+    log(QStringLiteral("Ring removal %1: strength=%2%, sigma=%3 px, %4 flat segment(s), %5/%6 projections. "
+                       "Segments shorter than %7 projections are skipped. Applied before detector extension.")
+        .arg(StripeConfig::method).arg(config.stripe.strengthPercent).arg(config.stripe.sigma)
+        .arg(ranges.size()).arg(eligible).arg(config.geometry.totalAngles).arg(ring::minimumAngles));
+    return ranges;
 }
 
 qint64 runOfflineFbp(const AppConfig& config, ProjectionStore& projectionStore,
+    const std::vector<ring::Range>& ringRanges,
     std::atomic_bool& stopRequested,
     const OfflineTomoReconstruction::LogCallback& log,
     const OfflineTomoReconstruction::ProgressCallback& progress,
@@ -1669,6 +1518,7 @@ qint64 runOfflineFbp(const AppConfig& config, ProjectionStore& projectionStore,
     std::vector<uint16_t> hostOut16(maxOut);
     qint64 fillMs = 0;
     float uploadMs = 0.0f;
+    float ringMs = 0.0f;
     float fftMs = 0.0f;
     float bpMs = 0.0f;
     float downloadMs = 0.0f;
@@ -1707,7 +1557,13 @@ qint64 runOfflineFbp(const AppConfig& config, ProjectionStore& projectionStore,
             hostSino.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "upload offline FBP sinogram");
         ensureCuda(cudaEventRecord(evAfterUpload.get(), stream), "record offline FBP upload event");
 
-        applyStripeRemovalFwIfEnabled(config, deviceRawSino.ptr(), currH, angleCount, width, stream, log);
+        CudaEvent evAfterRing(config.stripe.enable);
+        if (config.stripe.enable)
+        {
+            ring::correct(config.stripe, ringRanges, config.geometry.corShift, deviceRawSino.ptr(),
+                currH, angleCount, width, deviceSino.ptr(), deviceSino.count(), stream);
+            ensureCuda(cudaEventRecord(evAfterRing.get(), stream), "record ring removal event");
+        }
 
         const int transformCount = currH * angleCount;
         if (!launchPrepareFbpInput(deviceRawSino.ptr(), devicePadded.ptr(), transformCount, width, paddedLength,
@@ -1772,7 +1628,12 @@ qint64 runOfflineFbp(const AppConfig& config, ProjectionStore& projectionStore,
         ensureCuda(cudaEventElapsedTime(&segmentMs, evStart.get(), evAfterUpload.get()),
             "measure offline FBP upload");
         uploadMs += segmentMs;
-        ensureCuda(cudaEventElapsedTime(&segmentMs, evAfterUpload.get(), evAfterFft.get()),
+        if (config.stripe.enable)
+        {
+            ensureCuda(cudaEventElapsedTime(&segmentMs, evAfterUpload.get(), evAfterRing.get()), "measure ring removal");
+            ringMs += segmentMs;
+        }
+        ensureCuda(cudaEventElapsedTime(&segmentMs, config.stripe.enable ? evAfterRing.get() : evAfterUpload.get(), evAfterFft.get()),
             "measure offline FBP FFT");
         fftMs += segmentMs;
         ensureCuda(cudaEventElapsedTime(&segmentMs, evAfterFft.get(), evAfterBp.get()),
@@ -1834,6 +1695,9 @@ qint64 runOfflineFbp(const AppConfig& config, ProjectionStore& projectionStore,
             .arg(formatSeconds(stats.saveMs)));
     }
 
+    if (config.stripe.enable)
+        log(QStringLiteral("Ring removal time including profile transfers and estimation: %1 s.")
+            .arg(ringMs / 1000.0f, 0, 'f', 3));
     log(QStringLiteral("Offline FBP timing: fill=%1s upload=%2s fft/filter=%3s backproject=%4s download=%5s enqueue=%6s.")
         .arg(formatSeconds(fillMs))
         .arg(QString::number(uploadMs / 1000.0f, 'f', 3))
@@ -1863,10 +1727,10 @@ OfflineTomoResult OfflineTomoReconstruction::run(const AppConfig& inputConfig,
         throw std::runtime_error("OfflineTomoReconstruction requires OfflineFBP.");
     AppConfig config = inputConfig;
     appendReconDebug(QStringLiteral("OfflineTomoReconstruction config copied"));
-    appendReconDebug(QStringLiteral("OfflineTomoReconstruction run enter method=%1 stripe=%2 level=%3 watch=%4 save=%5")
+    appendReconDebug(QStringLiteral("OfflineTomoReconstruction run enter method=%1 ring=%2 strengthPercent=%3 watch=%4 save=%5")
         .arg(toString(config.io.reconMethod))
         .arg(config.stripe.enable)
-        .arg(config.stripe.level)
+        .arg(config.stripe.strengthPercent)
         .arg(config.io.watchDir)
         .arg(config.io.saveDir));
     config.io.tiffThreads = std::clamp(config.io.tiffThreads, 1, 64);
@@ -1893,18 +1757,6 @@ OfflineTomoResult OfflineTomoReconstruction::run(const AppConfig& inputConfig,
         .arg(std::clamp(config.preprocess.edgeExtendPx, 0, std::max(0, config.geometry.volW / 2)))
         .arg(std::clamp(config.preprocess.taperWidth, 0, std::max(0, config.geometry.volW / 2)))
         .arg(config.geometry.volW));
-    if (config.stripe.enable)
-    {
-        log(QStringLiteral("FW stripe removal enabled: sigma=%1, level=%2, wname=%3, z-chunk=%4. Runs on sinograms before Offline FBP filtering.")
-            .arg(config.stripe.sigma, 0, 'g', 6)
-            .arg(config.stripe.level)
-            .arg(config.stripe.waveletName.isEmpty() ? QStringLiteral("db5") : config.stripe.waveletName)
-            .arg(std::max(1, config.stripe.chunk)));
-        if (config.stripe.level > 0)
-        {
-            log(QStringLiteral("FW stripe uses db5 DWT/IDWT and damps vertical detail coefficients in Fourier space."));
-        }
-    }
     if (config.io.correctionMode == CorrectionMode::FlatDark)
     {
         log(QStringLiteral("Offline waiting for dark reference..."));
@@ -1980,16 +1832,19 @@ OfflineTomoResult OfflineTomoReconstruction::run(const AppConfig& inputConfig,
     stageTimer.start();
     ProjectionStore projectionStore(config.geometry.totalAngles, config.geometry.volH, config.geometry.volW,
         config.io.saveDir, log);
-    preprocessAllProjections(config, source, flat, dark, projectionStore, stopRequested, log, progress);
+    std::vector<int> flatByAngle;
+    preprocessAllProjections(config, source, flat, dark, projectionStore, flatByAngle, stopRequested, log, progress);
     if (stopRequested.load())
     {
         return OfflineTomoResult{ nullptr, config };
     }
     log(QStringLiteral("Offline preprocess complete in %1 s.").arg(formatSeconds(stageTimer.elapsed())));
 
+    const auto ringRanges = prepareRingRemoval(config, flatByAngle, log);
+    if (!flatByAngle.empty()) recordActualReconstructionParameters(config);
     stageTimer.restart();
     const qint64 algorithmReconstructionMs =
-        runOfflineFbp(config, projectionStore, stopRequested, log, progress, directPreview);
+        runOfflineFbp(config, projectionStore, ringRanges, stopRequested, log, progress, directPreview);
     if (!stopRequested.load())
     {
         log(QStringLiteral("%1 TIFF slices saved during reconstruction to %2.")

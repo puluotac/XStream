@@ -242,14 +242,16 @@ bool isRoutineMotorLog(const QString& text)
         QStringLiteral("axis "),
         QStringLiteral("axes "),
         QStringLiteral(" rdp"),
-        QStringLiteral(" str"),
         QStringLiteral(" aps"),
         QStringLiteral(" wtb"),
         QStringLiteral(" stp"),
         QStringLiteral("speed table"),
         QStringLiteral("position polling")
     };
-    bool motorMessage = false;
+    // STR17 and STR are motor queries. Words such as "strength" and
+    // "stride" belong to reconstruction and camera diagnostics.
+    static const QRegularExpression statusQuery(QStringLiteral(R"(\bstr[0-9]*\b)"));
+    bool motorMessage = lower.contains(statusQuery);
     for (const QString& marker : motorIndicators)
     {
         if (lower.contains(marker))
@@ -658,15 +660,7 @@ QJsonObject appConfigToJobObject(const AppConfig& cfg)
     phase["ALPHA_RATIO"] = cfg.phase.alphaRatio;
     job["PHASE"] = phase;
 
-    QJsonObject stripe;
-    stripe["ENABLE"] = false;
-    stripe["METHOD"] = cfg.stripe.method.isEmpty() ? QStringLiteral("FW") : cfg.stripe.method;
-    stripe["LEVEL"] = cfg.stripe.level;
-    stripe["WNAME"] = cfg.stripe.waveletName.isEmpty() ? QStringLiteral("db5") : cfg.stripe.waveletName;
-    stripe["SIGMA"] = cfg.stripe.sigma;
-    stripe["PAD"] = cfg.stripe.pad;
-    stripe["NCHUNK"] = cfg.stripe.chunk;
-    job["STRIPE"] = stripe;
+    job["STRIPE"] = cfg.stripe.toJsonObject();
 
     QJsonObject preprocess;
     preprocess["TAPER_WIDTH"] = cfg.preprocess.taperWidth;
@@ -751,26 +745,9 @@ void applyJobObjectToConfig(const QJsonObject& job, AppConfig& cfg)
         cfg.phase.pixelSizeUm = static_cast<float>(phase.value(QStringLiteral("PIXEL_SIZE_UM")).toDouble(cfg.phase.pixelSizeUm));
         cfg.phase.alphaRatio = static_cast<float>(phase.value(QStringLiteral("ALPHA_RATIO")).toDouble(cfg.phase.alphaRatio));
     }
-    const QJsonObject stripe = job.value(QStringLiteral("STRIPE")).toObject();
-    if (!stripe.isEmpty())
-    {
-        cfg.stripe.enable = stripe.value(QStringLiteral("ENABLE")).toBool(cfg.stripe.enable);
-        cfg.stripe.method = stripe.value(QStringLiteral("METHOD")).toString(cfg.stripe.method).toUpper();
-        if (cfg.stripe.method.isEmpty())
-        {
-            cfg.stripe.method = QStringLiteral("FW");
-        }
-        cfg.stripe.level = std::clamp(stripe.value(QStringLiteral("LEVEL")).toInt(cfg.stripe.level), 0, 20);
-        cfg.stripe.waveletName = stripe.value(QStringLiteral("WNAME")).toString(cfg.stripe.waveletName);
-        if (cfg.stripe.waveletName.isEmpty())
-        {
-            cfg.stripe.waveletName = QStringLiteral("db5");
-        }
-        cfg.stripe.sigma = std::max(0.01f, static_cast<float>(stripe.value(QStringLiteral("SIGMA")).toDouble(cfg.stripe.sigma)));
-        cfg.stripe.pad = stripe.value(QStringLiteral("PAD")).toBool(cfg.stripe.pad);
-        cfg.stripe.chunk = std::clamp(stripe.value(QStringLiteral("NCHUNK")).toInt(cfg.stripe.chunk), 1, 1024);
-        cfg.stripe.enable = false;
-    }
+    if (job.contains("STRIPE") || legacyRecon.isEmpty())
+        cfg.stripe = StripeConfig::fromJsonObject(job.value("STRIPE").toObject());
+
     const QJsonObject preprocess = job.value(QStringLiteral("PREPROCESS")).toObject();
     if (!preprocess.isEmpty())
     {
@@ -1646,16 +1623,20 @@ MainWindow::MainWindow(QWidget* parent)
 
     auto* preprocessGroup = new QGroupBox(QStringLiteral("Preprocess"), settingsHost);
     auto* preprocessForm = new QFormLayout(preprocessGroup);
-    stripeEnableCheck_ = new QCheckBox(QStringLiteral("Enable FW Stripe"), preprocessGroup);
-    stripeLevelSpin_ = makeSpin<QSpinBox>(preprocessGroup, 0, 20, 1);
-    stripeSigmaSpin_ = makeSpin<QDoubleSpinBox>(preprocessGroup, 0.01, 20.0, 0.1);
-    stripeSigmaSpin_->setDecimals(3);
-    stripeEnableCheck_->setToolTip(QStringLiteral("FW stripe/ring artifact suppression is temporarily disabled for beamline commissioning."));
-    stripeLevelSpin_->setToolTip(QStringLiteral("FW stripe/ring artifact suppression is temporarily disabled for beamline commissioning."));
-    stripeSigmaSpin_->setToolTip(QStringLiteral("FW stripe/ring artifact suppression is temporarily disabled for beamline commissioning."));
-    stripeEnableCheck_->hide();
-    stripeLevelSpin_->hide();
-    stripeSigmaSpin_->hide();
+    stripeEnableCheck_ = new QCheckBox(QStringLiteral("Ring Removal"), preprocessGroup);
+    stripeStrengthSpin_ = makeSpin<QSpinBox>(preprocessGroup, 0, 100, 5);
+    stripeSigmaSpin_ = makeSpin<QDoubleSpinBox>(preprocessGroup, StripeConfig::minSigma, StripeConfig::maxSigma, 0.5);
+    stripeSigmaSpin_->setDecimals(1);
+    stripeEnableCheck_->setObjectName(QStringLiteral("ringRemoval"));
+    stripeStrengthSpin_->setObjectName(QStringLiteral("ringStrength"));
+    stripeSigmaSpin_->setObjectName(QStringLiteral("ringSigma"));
+    stripeEnableCheck_->setToolTip(QStringLiteral("单套步进、飞扫及手动离线队列去环。需要完整角度投影，每段平场至少 32 张。实时重建和 Mosaic 自动重建保持原处理。"));
+    stripeStrengthSpin_->setToolTip(QStringLiteral("扣除估算列偏差的百分比。建议从 95 开始。真实同心结构较多时降低强度，并与关闭去环的切片对照。"));
+    stripeSigmaSpin_->setToolTip(QStringLiteral("探测器水平方向的高斯标准差，单位为原始像素。建议从 5 开始。增大可抑制更宽的条纹，也更可能削弱真实结构。"));
+    stripeStrengthSpin_->setEnabled(false);
+    stripeSigmaSpin_->setEnabled(false);
+    connect(stripeEnableCheck_, &QCheckBox::toggled, stripeStrengthSpin_, &QWidget::setEnabled);
+    connect(stripeEnableCheck_, &QCheckBox::toggled, stripeSigmaSpin_, &QWidget::setEnabled);
     taperSpin_ = makeSpin<QSpinBox>(preprocessGroup, 0, 0, 1);
     taperSpin_->setToolTip(QStringLiteral("固定为0：当前验证方案只使用 EDGE_EXTEND=256，不使用投影 Taper。"));
     flatGapSpin_ = makeSpin<QSpinBox>(preprocessGroup, 0, 20000, 1);
@@ -1663,11 +1644,8 @@ MainWindow::MainWindow(QWidget* parent)
     filterCombo_ = makeCombo(preprocessGroup);
     filterCombo_->addItems({ "shepp-logan", "ram-lak", "cosine", "hamming", "hann" });
     preprocessForm->addRow(stripeEnableCheck_);
-    preprocessForm->addRow(QStringLiteral("Stripe Level"), stripeLevelSpin_);
-    preprocessForm->addRow(QStringLiteral("Stripe Sigma"), stripeSigmaSpin_);
-    preprocessForm->setRowVisible(stripeEnableCheck_, false);
-    preprocessForm->setRowVisible(stripeLevelSpin_, false);
-    preprocessForm->setRowVisible(stripeSigmaSpin_, false);
+    preprocessForm->addRow(QStringLiteral("Strength (%)"), stripeStrengthSpin_);
+    preprocessForm->addRow(QStringLiteral("Sigma (px)"), stripeSigmaSpin_);
     preprocessForm->addRow(QStringLiteral("Taper"), taperSpin_);
     preprocessForm->addRow(QStringLiteral("Flat Gap"), flatGapSpin_);
     preprocessForm->addRow(QStringLiteral("Flat Num"), flatNumSpin_);
@@ -2024,7 +2002,7 @@ void MainWindow::applyConfig(const AppConfig& config)
     pixelSpin_->setValue(config.phase.pixelSizeUm);
     alphaSpin_->setValue(config.phase.alphaRatio);
     stripeEnableCheck_->setChecked(config.stripe.enable);
-    stripeLevelSpin_->setValue(config.stripe.level);
+    stripeStrengthSpin_->setValue(config.stripe.strengthPercent);
     stripeSigmaSpin_->setValue(config.stripe.sigma);
     taperSpin_->setValue(0);
     flatGapSpin_->setValue(config.preprocess.flatGap);
@@ -2146,13 +2124,9 @@ AppConfig MainWindow::configFromUi() const
     cfg.phase.distanceM = static_cast<float>(distanceSpin_->value());
     cfg.phase.pixelSizeUm = static_cast<float>(pixelSpin_->value());
     cfg.phase.alphaRatio = static_cast<float>(alphaSpin_->value());
-    cfg.stripe.enable = false;
-    cfg.stripe.method = QStringLiteral("FW");
-    cfg.stripe.level = stripeLevelSpin_->value();
-    cfg.stripe.waveletName = QStringLiteral("db5");
+    cfg.stripe.enable = stripeEnableCheck_->isChecked();
+    cfg.stripe.strengthPercent = stripeStrengthSpin_->value();
     cfg.stripe.sigma = static_cast<float>(stripeSigmaSpin_->value());
-    cfg.stripe.pad = true;
-    cfg.stripe.chunk = 16;
     cfg.preprocess.method = PreprocessMethod::Log;
     cfg.preprocess.airValue = 1.0f;
     cfg.preprocess.edgeExtendPx = 256;
@@ -4432,6 +4406,7 @@ void MainWindow::startCtAcquisition()
     {
         ctSettings_.reconConfig.preprocess.edgeExtendPx = 256;
         ctSettings_.reconConfig.preprocess.taperWidth = 0;
+        ctSettings_.reconConfig.stripe.enable = false;
     }
     if (ctSettings_.reconConfig.io.reconMethod == ReconMethod::RealTimeFBP)
     {
@@ -5072,7 +5047,8 @@ void MainWindow::startInternalCtReplay()
     }
 
     AppConfig reconConfig = configFromUi();
-    applyJobObjectToConfig(sourceJobObj, reconConfig);
+    const auto replaySettings = sourceJobObj.value("SETTINGS").toObject();
+    applyJobObjectToConfig(replaySettings.isEmpty() ? sourceJobObj : replaySettings, reconConfig);
     if (reconConfig.io.reconMethod == ReconMethod::RealTimeFBP)
     {
         reconConfig.io.reconMethod = ReconMethod::OfflineFBP;
@@ -5103,16 +5079,6 @@ void MainWindow::startInternalCtReplay()
         cfgGroup.firstFlatIndex = group.firstFlatIndex;
         cfgGroup.flatCount = group.flatCount;
         reconConfig.preprocess.flatGroups.append(cfgGroup);
-    }
-    if (qEnvironmentVariableIntValue("CT_REPLAY_FORCE_STRIPE") == 1)
-    {
-        reconConfig.stripe.enable = false;
-        reconConfig.stripe.method = QStringLiteral("FW");
-        if (reconConfig.stripe.waveletName.isEmpty())
-        {
-            reconConfig.stripe.waveletName = QStringLiteral("db5");
-        }
-        appendLog(QStringLiteral("Internal CT replay ignored CT_REPLAY_FORCE_STRIPE because FW stripe removal is temporarily disabled."));
     }
 
     ctSettings_ = {};
@@ -6993,7 +6959,38 @@ void MainWindow::runManualOutputSmoke()
     if (!f.open(QIODevice::ReadOnly) || output.isEmpty() || QFileInfo::exists(output)) {
         QCoreApplication::exit(11); return;
     }
-    applyConfig(AppConfig::fromJsonObject(QJsonDocument::fromJson(f.readAll()).object()));
+    const AppConfig requested = AppConfig::fromJsonObject(QJsonDocument::fromJson(f.readAll()).object());
+    applyConfig(requested);
+    if (qEnvironmentVariableIsSet("CT_RING_TEST"))
+    {
+        reconstructionTabs_->setCurrentIndex(0);
+        auto* page = qobject_cast<QScrollArea*>(reconstructionTabs_->currentWidget());
+        if (!page || !stripeEnableCheck_->isChecked() || !stripeStrengthSpin_->isEnabled()
+            || !stripeSigmaSpin_->isEnabled() || !stripeEnableCheck_->isVisibleTo(page)
+            || stripeStrengthSpin_->buttonSymbols() != QAbstractSpinBox::NoButtons
+            || stripeSigmaSpin_->buttonSymbols() != QAbstractSpinBox::NoButtons
+            || configFromUi().stripe.toJsonObject() != requested.stripe.toJsonObject()) {
+            QCoreApplication::exit(41); return;
+        }
+        stripeEnableCheck_->click();
+        if (stripeStrengthSpin_->isEnabled() || stripeSigmaSpin_->isEnabled()) {
+            QCoreApplication::exit(42); return;
+        }
+        stripeEnableCheck_->click();
+        const QString savedReconMethod = reconMethodCombo_->currentText();
+        reconMethodCombo_->setCurrentText(QStringLiteral("RealTimeFBP"));
+        QCoreApplication::processEvents();
+        if (stripeEnableCheck_->isEnabled() || stripeStrengthSpin_->isEnabled() || stripeSigmaSpin_->isEnabled()) {
+            QCoreApplication::exit(43); return;
+        }
+        reconMethodCombo_->setCurrentText(savedReconMethod);
+        QCoreApplication::processEvents();
+        if (!stripeEnableCheck_->isEnabled() || !stripeStrengthSpin_->isEnabled() || !stripeSigmaSpin_->isEnabled()) {
+            QCoreApplication::exit(44); return;
+        }
+        page->ensureWidgetVisible(stripeSigmaSpin_);
+        page->grab().save(qEnvironmentVariable("CT_UI_SMOKE") + "/ring_controls.png");
+    }
     const QString projection = QDir(root).filePath("Tile_0001");
     watchDirEdit_->setText(projection);
     saveDirEdit_->setText(output);
@@ -7006,14 +7003,20 @@ void MainWindow::runManualOutputSmoke()
     if (!reconQueuePaths_.isEmpty() || controller_.isBusy()) { QCoreApplication::exit(14); return; }
     saveDirEdit_->setText(output); enqueueCurrentReconJob();
     if (!QFileInfo::exists(QDir(output).filePath("reconstruction.json"))) { QCoreApplication::exit(15); return; }
+    const bool testRing = qEnvironmentVariableIsSet("CT_RING_TEST");
+    if (testRing) stripeEnableCheck_->setChecked(false); // Verify independence from later edits.
     auto *watch = new QTimer(this);
-    connect(watch, &QTimer::timeout, this, [this, output, watch]() {
+    connect(watch, &QTimer::timeout, this, [this, output, watch, testRing, requested]() {
         if (controller_.isBusy() || !activeQueueJobPath_.isEmpty() || !reconQueuePaths_.isEmpty()) return;
         watch->stop();
         QJsonObject record;
         const bool ok = readJsonFile(QDir(output).filePath("reconstruction.json"), &record) &&
             record.value("STATUS").toString() == "done" && record.value("OUTPUT_DIR").toString() == output &&
-            QDir(output).entryList({"*.json"}, QDir::Files).size() == 1;
+            QDir(output).entryList({"*.json"}, QDir::Files).size() == 1 &&
+            (!testRing || (logEdit_->toPlainText().contains(QStringLiteral("Ring removal GROUPED_COLUMN_V1"))
+                && record["SETTINGS"].toObject()["STRIPE"].toObject() == requested.stripe.toJsonObject()
+                && record["ACTUAL_PARAMETERS"].toObject()["STRIPE"].toObject() == requested.stripe.toJsonObject()
+                && record["RING_REMOVAL"].toObject()["APPLIED_ANGLES"].toInt() > 0));
         QFile log(qEnvironmentVariable("CT_UI_SMOKE") + "/manual_output.log");
         if (log.open(QIODevice::WriteOnly)) log.write(logEdit_->toPlainText().toUtf8());
         QCoreApplication::exit(ok ? 0 : 16);
@@ -7539,6 +7542,14 @@ void MainWindow::updateReconMethodUiState()
 
     const ReconMethod method = reconMethodFromString(reconMethodCombo_->currentText());
     const bool offline = method == ReconMethod::OfflineFBP;
+
+    if (stripeEnableCheck_)
+    {
+        stripeEnableCheck_->setText(offline ? QStringLiteral("Ring Removal") : QStringLiteral("Ring Removal (OfflineFBP only)"));
+        stripeEnableCheck_->setEnabled(offline);
+        if (stripeStrengthSpin_) stripeStrengthSpin_->setEnabled(offline && stripeEnableCheck_->isChecked());
+        if (stripeSigmaSpin_) stripeSigmaSpin_->setEnabled(offline && stripeEnableCheck_->isChecked());
+    }
 
     if (batchSpin_ != nullptr)
     {
