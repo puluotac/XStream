@@ -9,6 +9,7 @@
 #include "core/recon/Bp3dCudaBackend.h"
 #include "core/recon/CpuVolumeBuffer.h"
 #include "core/recon/GpuVolumeBuffer.h"
+#include "core/recon/GpuWorkPriority.h"
 #include "core/recon/IReconstructionVolume.h"
 #include "core/recon/OfflineTomoReconstruction.h"
 #include "core/recon/ReconstructionRuntimeCache.h"
@@ -316,6 +317,7 @@ void ReconstructionWorker::process()
         };
 
         stopRequested_.store(false);
+        const ForegroundGpuWork gpuPriority;
         emit logMessage(QStringLiteral("=== Starting C++ Custom Recon ==="));
         emit logMessage(QStringLiteral("Recon method dispatch: %1.").arg(toString(config_.io.reconMethod)));
         appendReconDebug(QStringLiteral("worker emitted start logs"));

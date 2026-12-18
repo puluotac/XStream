@@ -50,6 +50,8 @@ add_library(ct_workstation_cuda STATIC
     src/cuda/offline_tomo_kernels.cu
     src/cuda/stripe_removal_kernels.h
     src/cuda/stripe_removal_kernels.cu
+    src/cuda/mosaic_fusion.h
+    src/cuda/mosaic_fusion.cu
 )
 
 target_include_directories(ct_workstation_cuda
@@ -71,10 +73,14 @@ set_target_properties(ct_workstation_cuda PROPERTIES
     CUDA_RESOLVE_DEVICE_SYMBOLS ON
 )
 
-target_compile_options(ct_workstation_cuda
-    PRIVATE
-        $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>
+set_source_files_properties(
+    src/cuda/bp3d_kernel.cu
+    src/cuda/preprocess_kernels.cu
+    src/cuda/offline_tomo_kernels.cu
+    src/cuda/stripe_removal_kernels.cu
+    PROPERTIES COMPILE_OPTIONS "--use_fast_math"
 )
+set_source_files_properties(src/cuda/mosaic_fusion.cu PROPERTIES COMPILE_OPTIONS "--fmad=false")
 
 add_library(ct_workstation_core STATIC
     src/app/ReconstructionController.h
@@ -100,11 +106,17 @@ add_library(ct_workstation_core STATIC
     src/core/stitch/MosaicRegistration.cpp
     src/core/stitch/MosaicGeometryCorrection.h
     src/core/stitch/MosaicGraph.h
+    src/core/stitch/MosaicPairs.h
+    src/core/stitch/MosaicPairs.cpp
     src/core/stitch/MosaicVolumeMatch.cpp
     src/core/stitch/MosaicVolumeMatch.h
     src/core/stitch/MosaicVolumeRegistration.cpp
     src/core/stitch/MosaicFusion.h
     src/core/stitch/MosaicFusion.cpp
+    src/core/stitch/MosaicPipeline.h
+    src/core/stitch/MosaicPipeline.cpp
+    src/core/stitch/MosaicGpu.cpp
+    src/core/stitch/MosaicGpu.h
     src/core/stitch/ProjectionPreview.cpp
     src/core/stitch/Mosaic.cpp
     src/core/config/AppConfig.h
@@ -147,6 +159,7 @@ add_library(ct_workstation_core STATIC
     src/core/recon/ReconstructionRuntimeCache.cpp
     src/core/recon/OfflineTomoReconstruction.h
     src/core/recon/OfflineTomoReconstruction.cpp
+    src/core/recon/GpuWorkPriority.h
     src/core/recon/ReconstructionWorker.h
     src/core/recon/ReconstructionWorker.cpp
     src/core/save/SaveWorker.h

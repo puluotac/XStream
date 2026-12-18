@@ -12,6 +12,15 @@ struct DiskTile
     QStringList files;
     cv::Vec3d origin;
     int ix = 0, iy = 0, iz = 0;
+    QByteArray identity; // Geometry, reconstruction record and file inventory.
+    double corShift = 0.;
+};
+
+struct Matching
+{
+    PairCache *cache = nullptr;
+    int workers = 2;
+    bool prepareOnly = false;
 };
 
 struct Correction
@@ -28,7 +37,12 @@ struct Correction
 
 struct Registration
 {
+    struct CheckPoint {
+        int a,b,group;
+        cv::Vec3d first,second; // Centre-relative pair of measured features.
+    };
     QVector<Correction> corrections;
+    std::vector<std::vector<CheckPoint>> checks;
     QJsonObject report;
     QString warning;
     bool volumetric = false;
@@ -36,7 +50,8 @@ struct Registration
 };
 
 Registration registerTiles(const QVector<DiskTile> &tiles, int width, double radius,
-                           const std::atomic_bool &stop, const MosaicLog &log);
+                           const std::atomic_bool &stop, const MosaicLog &log,const Matching &opts={});
 Registration registerVolumes(const QVector<DiskTile> &tiles, int width, double radius,
-                             const QString &model, const std::atomic_bool &stop, const MosaicLog &log);
+                             const QString &model, const std::atomic_bool &stop, const MosaicLog &log,
+                             const Matching &opts={});
 } // namespace ct::mosaic

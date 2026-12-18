@@ -2,14 +2,18 @@
 #include "core/config/AppConfig.h"
 #include "core/io/ImageFileIo.h"
 #include "core/stitch/Mosaic.h"
+#include "core/stitch/MosaicPairs.h"
+#include "core/stitch/MosaicPipeline.h"
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QElapsedTimer>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QSet>
 #include <QTemporaryDir>
+#include <QThread>
 #include <cmath>
 #include <iostream>
 #include <memory>
@@ -535,14 +539,75 @@ int main(int argc, char **argv)
                         valid=value.isDouble() && value.toDouble()>=0;
                     else if (key=="REGISTRATION_MODEL" || key=="REGISTRATION_FROM")
                         valid=value.isString() && !value.toString().trimmed().isEmpty();
-                    else if (key=="REGISTRATION_ONLY") valid=value.isBool();
-                    else if (key=="OUTPUT_FIRST_SLICE" || key=="OUTPUT_SLICE_COUNT")
+                    else if (key=="REGISTRATION_ONLY" || key=="PREPARE_PAIRS") valid=value.isBool();
+                    else if (key=="OUTPUT_FIRST_SLICE" || key=="OUTPUT_SLICE_COUNT" || key=="WAIT_FOR_RECON_SECONDS")
                         valid=value.isDouble() && value.toInt(-1)==value.toDouble() && value.toInt(-1)>=0;
-                    insist(valid,"Unsupported or invalid Mosaic processing setting.");
+                    insist(valid || ct::mosaic::validTuningOption(key,value),
+                           "Unsupported or invalid Mosaic processing setting.");
                 }
             }
+            std::unique_ptr<ct::mosaic::PairCache> pairs;
+            const int waitSeconds=processing.take("WAIT_FOR_RECON_SECONDS").toInt(0);
+            insist(!waitSeconds || processing.value("PREPARE_PAIRS").toBool(),
+                   "WAIT_FOR_RECON_SECONDS requires PREPARE_PAIRS.");
+            if (processing.take("PREPARE_PAIRS").toBool()) {
+                // Exercise the same CPU worker used for completed queue
+                // entries in the GUI. The final solve still validates the
+                // input and applies the usual global model.
+                insist(args[4] == "Recon" && !processing.contains("REGISTRATION_FROM") &&
+                       processing.value("REGISTRATION_MODEL").toString("auto") == "auto",
+                       "Pair preparation uses auto registration and the standard Recon directory.");
+                const auto manifest=read(args[2]);
+                const auto config=manifest.value("CONFIG").toObject();
+                const auto width=manifest.value("IMAGE_WIDTH").toInt();
+                const auto requested=processing.value("RECONSTRUCTION_RADIUS_PX").toDouble(
+                    config.value("RECONSTRUCTION_RADIUS_PX").toDouble());
+                const auto radius=requested>0. ? requested : width*ct::MosaicConfig::fromJson(config).usableDiameter/2.;
+                pairs=std::make_unique<ct::mosaic::PairCache>();
+                QElapsedTimer watch;
+                watch.start();
+                int prepared=0;
+                qint64 active=0;
+                QStringList pending;
+                for (const auto &v:manifest.value("TILES").toArray()) {
+                    const auto tile=v.toObject().value("DIRECTORY").toString();
+                    insist(!tile.isEmpty() && tile!="." && tile!=".." && !tile.contains('/') && !tile.contains('\\'),
+                           "Invalid tile path for preparation.");
+                    pending+=tile;
+                }
+                const QDir root=QFileInfo(args[2]).dir();
+                while (!pending.isEmpty()) {
+                    insist(!stop->load(),"Mosaic stopped by user.");
+                    bool progressed=false;
+                    for (auto it=pending.begin(); it!=pending.end();) {
+                        if (waitSeconds) {
+                            QFile current(root.filePath(*it+"/Recon/reconstruction.json"));
+                            if (!current.open(QIODevice::ReadOnly) ||
+                                QJsonDocument::fromJson(current.readAll()).object().value("STATUS")!="done") {
+                                ++it;
+                                continue;
+                            }
+                        }
+                        QElapsedTimer matchTimer;
+                        matchTimer.start();
+                        const auto count=ct::prepareMosaicPairs(args[2],*it,radius,*pairs,*stop);
+                        active+=matchTimer.elapsed();
+                        if (waitSeconds)
+                            std::cout<<it->toStdString()<<": "<<count<<" new neighbour matches, elapsed "
+                                     <<watch.elapsed()/1000.<<" s."<<std::endl;
+                        prepared+=count;
+                        it=pending.erase(it);
+                        progressed=true;
+                    }
+                    if (pending.isEmpty()) break;
+                    insist(watch.elapsed()<qint64(waitSeconds)*1000,"Timed out waiting for tile reconstructions.");
+                    if (!progressed) QThread::msleep(500);
+                }
+                std::cout<<"Prepared "<<prepared<<" pairs in "<<active/1000.<<" active s ("
+                         <<watch.elapsed()/1000.<<" s including waits)."<<std::endl;
+            }
             ct::stitchMosaic(args[2], args[3], args[4], *stop,
-                             [](const QString &s) { std::cout << s.toStdString() << std::endl; }, processing);
+                             [](const QString &s) { std::cout << s.toStdString() << std::endl; }, processing,pairs.get());
             return 0;
         }
         if (args.size() == 2 && args[1] == "--test")

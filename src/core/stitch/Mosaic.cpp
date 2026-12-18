@@ -1,9 +1,12 @@
 #include "core/stitch/Mosaic.h"
 #include "core/stitch/MosaicFusion.h"
+#include "core/stitch/MosaicPipeline.h"
+#include "core/stitch/MosaicPairs.h"
 #include "core/common/SliceGeometry.h"
 #include "core/io/ImageFileIo.h"
 #include <QCryptographicHash>
 #include <QDir>
+#include <QDateTime>
 #include <QFile>
 #include <QElapsedTimer>
 #include <QFileInfo>
@@ -13,6 +16,7 @@
 #include <QSaveFile>
 #include <QSet>
 #include <QStorageInfo>
+#include <QThread>
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -470,38 +474,18 @@ cv::Vec3d mosaicVoxelOrigin(const QJsonObject &manifest, const QJsonObject &tile
     for (int j=0; j<3; ++j) require(std::isfinite(offset[j]), "Nonfinite motor offset.");
     return tilePlacement(offset, c.pixelUm);
 }
-void stitchMosaic(const QString &manifest, const QString &output, const QString &tileReconName,
-                  std::atomic_bool &stop, const MosaicLog &log,
-                  const QJsonObject &processing)
+namespace
 {
-    const auto m = readJson(manifest);
-    require(m.value("TYPE").toString() == "CT_STREAM_MOSAIC" && m.value("COMPLETED").toBool(),
-            "Completed mosaic acquisition manifest required.");
-    require(!tileReconName.isEmpty() && tileReconName != "." && tileReconName != ".." && !tileReconName.contains('/') &&
-                !tileReconName.contains('\\'),
-            "Tile reconstruction must be a directory name.");
-    require(!QFileInfo::exists(output), "Choose a new mosaic output directory; existing output is never overwritten.");
-    auto config = m.value("CONFIG").toObject();
-    require(config.value("PIXEL_UM").isDouble(), "Missing effective pixel size in Mosaic manifest.");
-    for (const auto *key : {"RECONSTRUCTION_RADIUS_PX", "RECONSTRUCTION_FEATHER_PX"})
-        if (processing.contains(key)) config[key] = processing.value(key);
-    const auto c = MosaicConfig::fromJson(config);
-    const int w = m.value("IMAGE_WIDTH").toInt(), h = m.value("IMAGE_HEIGHT").toInt();
-    require(w >= 8 && h >= 4 && c.pixelUm > 0 && std::isfinite(c.pixelUm)
-                && c.overlap >= 0 && c.overlap < 1,
-            "Invalid mosaic reconstruction parameters.");
-    auto tiles = m.value("TILES").toArray();
-    require(!tiles.empty() && tiles.size() <= 10000, "Invalid tile list.");
-    const bool hasGrid = m.contains("X0_COUNT") || m.contains("X90_COUNT") || m.contains("Z_COUNT");
-    const int nx = m.value("X0_COUNT").toInt(), ny = m.value("X90_COUNT").toInt(), nz = m.value("Z_COUNT").toInt();
-    if (hasGrid)
-        require(nx > 0 && ny > 0 && nz > 0 && nx <= tiles.size() && ny <= tiles.size() && nz <= tiles.size()
-                    && qint64(nx) * ny * nz == tiles.size(), "Mosaic tile count does not match X0/X90/Z grid.");
+void loadTiles(const QString &manifest,const QJsonObject &m,const QJsonArray &tiles,
+               const MosaicConfig &c,const QString &tileReconName,const std::atomic_bool &stop,
+               bool inventory,QVector<DiskTile> &inputs,QJsonObject &referenceSettings,
+               QVector<cv::Vec3d> &positions)
+{
     QString root = QFileInfo(manifest).absolutePath();
-    QVector<DiskTile> inputs;
-    QJsonObject referenceSettings;
     QSet<QString> gridCells, directories;
-    QVector<cv::Vec3d> positions;
+    const int w=m.value("IMAGE_WIDTH").toInt(),h=m.value("IMAGE_HEIGHT").toInt();
+    const int nx=m.value("X0_COUNT").toInt(),ny=m.value("X90_COUNT").toInt(),nz=m.value("Z_COUNT").toInt();
+    const bool hasGrid=m.contains("X0_COUNT") || m.contains("X90_COUNT") || m.contains("Z_COUNT");
     for (auto v : tiles)
     {
         checkStop(&stop);
@@ -546,6 +530,7 @@ void stitchMosaic(const QString &manifest, const QString &output, const QString 
                         "Inconsistent logical start angle in " + name + ". Check forward/reverse numbering.");
             }
         }
+        d.corShift=geom.value("COR_SHIFT").toDouble();
         geom.remove("COR_SHIFT");
         geom.remove("COR_AUTO");
         auto io = params.value("IO").toObject();
@@ -566,8 +551,8 @@ void stitchMosaic(const QString &manifest, const QString &output, const QString 
             require(settings == referenceSettings,
                     "Tiles use different reconstruction settings (Alpha, geometry or preprocessing).");
         QString prefix = params.value("IO").toObject().value("FILE_PREFIX").toString("Slice");
-        const QStringList names =
-            QDir(d.directory).entryList({prefix + "_*.tif", prefix + "_*.tiff"}, QDir::Files, QDir::Name);
+        const auto names=QDir(d.directory).entryInfoList(
+            {prefix + "_*.tif",prefix + "_*.tiff"},QDir::Files,QDir::Name);
         require(names.size() == h, "Tile slice count mismatch: " + name);
         const auto filenameKey = [](const QString &filename) {
 #ifdef Q_OS_WIN
@@ -577,7 +562,18 @@ void stitchMosaic(const QString &manifest, const QString &output, const QString 
 #endif
         };
         QHash<QString, QString> filenames;
-        for (const auto &filename : names) filenames.insert(filenameKey(filename), filename);
+        QCryptographicHash key(QCryptographicHash::Sha256);
+        key.addData(d.directory.toUtf8());
+        key.addData(QJsonDocument(result).toJson(QJsonDocument::Compact));
+        key.addData(QJsonDocument(t).toJson(QJsonDocument::Compact));
+        for (const auto &file:names) {
+            const QString filename=file.fileName();
+            filenames.insert(filenameKey(filename),filename);
+            if (inventory) {
+                key.addData(filename.toUtf8());
+                key.addData(QByteArray::number(file.size())+":"+QByteArray::number(file.lastModified().toMSecsSinceEpoch()));
+            }
+        }
         const QDir tileDirectory(d.directory);
         d.files.reserve(h);
         for (int k = 0; k < h; ++k)
@@ -604,9 +600,94 @@ void stitchMosaic(const QString &manifest, const QString &output, const QString 
             require(std::isfinite(d.origin[axis]) &&
                         std::abs(d.origin[axis]) <= double(std::numeric_limits<int>::max() / 2),
                     "Mosaic tile position is outside the supported pixel range: " + name);
+        if (inventory) {
+            key.addData(QJsonDocument(vec(d.origin)).toJson(QJsonDocument::Compact));
+            d.identity=key.result().toHex();
+        }
         positions.append(d.origin);
         inputs.append(d);
     }
+}
+} // namespace
+
+int prepareMosaicPairs(const QString &manifest,const QString &tileDirectory,double radius,
+                       mosaic::PairCache &cache,const std::atomic_bool &stop)
+{
+    checkStop(&stop);
+    const auto m=readJson(manifest);
+    const auto tiles=m.value("TILES").toArray();
+    const int w=m.value("IMAGE_WIDTH").toInt(),h=m.value("IMAGE_HEIGHT").toInt();
+    if (m.value("TYPE")!="CT_STREAM_MOSAIC" || w<128 || h<4 || tiles.size()<2) return 0;
+    const auto c=MosaicConfig::fromJson(m.value("CONFIG").toObject());
+    if (!(c.pixelUm>0.) || !(radius>0.)) return 0;
+    QJsonObject center;
+    for (const auto &value:tiles)
+        if (value.toObject().value("DIRECTORY")==tileDirectory) center=value.toObject();
+    if (!center.value("COMPLETED").toBool()) return 0;
+    QJsonArray local;
+    const QDir root=QFileInfo(manifest).dir();
+    for (const auto &value:tiles) {
+        const auto t=value.toObject();
+        if (!t.value("COMPLETED").toBool()) continue;
+        qint64 distance=0;
+        for (auto k:{"IX","IY","IZ"})
+            distance+=std::abs(qint64(t.value(k).toInt())-center.value(k).toInt());
+        if (distance>1) continue;
+        const QString name=t.value("DIRECTORY").toString();
+        if (name.isEmpty() || name==".." || name=="." || name.contains('/') || name.contains('\\')) continue;
+        const auto record=root.filePath(name+"/Recon/reconstruction.json");
+        if (QFileInfo::exists(record) && readJson(record).value("STATUS")=="done") local.append(t);
+    }
+    if (local.size()<2) return 0;
+    QVector<DiskTile> inputs;
+    QJsonObject settings;
+    QVector<cv::Vec3d> positions;
+    loadTiles(manifest,m,local,c,"Recon",stop,true,inputs,settings,positions);
+    const mosaic::Matching opts{&cache,1,true};
+    const auto log=[](const QString &){};
+    radius=std::min(radius,(w-1)*.5);
+    // Z_COUNT is the final planned grid even if the second height has not
+    // arrived. The first row must use the same matcher as the eventual fit.
+    const auto fit=m.value("Z_COUNT").toInt()>1
+        ? mosaic::registerVolumes(inputs,w,radius,"auto",stop,log,opts)
+        : mosaic::registerTiles(inputs,w,radius,stop,log,opts);
+    return fit.report.value("MATCHED_NOW").toInt();
+}
+
+void stitchMosaic(const QString &manifest, const QString &output, const QString &tileReconName,
+                  std::atomic_bool &stop, const MosaicLog &log,
+                  const QJsonObject &processing,mosaic::PairCache *cache)
+{
+    const auto m = readJson(manifest);
+    require(m.value("TYPE").toString() == "CT_STREAM_MOSAIC" && m.value("COMPLETED").toBool(),
+            "Completed mosaic acquisition manifest required.");
+    require(!tileReconName.isEmpty() && tileReconName != "." && tileReconName != ".." && !tileReconName.contains('/') &&
+                !tileReconName.contains('\\'),
+            "Tile reconstruction must be a directory name.");
+    require(!QFileInfo::exists(output), "Choose a new mosaic output directory; existing output is never overwritten.");
+    auto config = m.value("CONFIG").toObject();
+    require(config.value("PIXEL_UM").isDouble(), "Missing effective pixel size in Mosaic manifest.");
+    for (const auto *key : {"RECONSTRUCTION_RADIUS_PX", "RECONSTRUCTION_FEATHER_PX"})
+        if (processing.contains(key)) config[key] = processing.value(key);
+    const auto c = MosaicConfig::fromJson(config);
+    const int w = m.value("IMAGE_WIDTH").toInt(), h = m.value("IMAGE_HEIGHT").toInt();
+    require(w >= 8 && h >= 4 && c.pixelUm > 0 && std::isfinite(c.pixelUm)
+                && c.overlap >= 0 && c.overlap < 1,
+            "Invalid mosaic reconstruction parameters.");
+    auto tiles = m.value("TILES").toArray();
+    require(!tiles.empty() && tiles.size() <= 10000, "Invalid tile list.");
+    const bool hasGrid = m.contains("X0_COUNT") || m.contains("X90_COUNT") || m.contains("Z_COUNT");
+    const int nx = m.value("X0_COUNT").toInt(), ny = m.value("X90_COUNT").toInt(), nz = m.value("Z_COUNT").toInt();
+    if (hasGrid)
+        require(nx > 0 && ny > 0 && nz > 0 && nx <= tiles.size() && ny <= tiles.size() && nz <= tiles.size()
+                    && qint64(nx) * ny * nz == tiles.size(), "Mosaic tile count does not match X0/X90/Z grid.");
+    QVector<DiskTile> inputs;
+    QJsonObject referenceSettings;
+    QVector<cv::Vec3d> positions;
+    loadTiles(manifest,m,tiles,c,tileReconName,stop,cache!=nullptr,inputs,referenceSettings,positions);
+    mosaic::Matching matching{cache};
+    const int defaultMatchWorkers=std::clamp(QThread::idealThreadCount()/8,1,4);
+    matching.workers=std::clamp(processing.value("MATCH_WORKERS").toInt(defaultMatchWorkers),1,4);
     const double maxRadius = (w - 1) / 2.0;
     const double requested = c.reconstructionRadiusPx > 0 ? c.reconstructionRadiusPx : w * c.usableDiameter / 2;
     const double radius = std::clamp(requested, 1.0, maxRadius);
@@ -620,6 +701,55 @@ void stitchMosaic(const QString &manifest, const QString &output, const QString 
     const QString fingerprint = jsonFingerprint(m);
     const QString referencePath = processing.value("REGISTRATION_FROM").toString().trimmed();
     mosaic::Registration fit;
+    mosaic::PairCache::Verified session;
+    bool validated=false;
+    const bool remember=cache && mode=="auto" && referencePath.isEmpty();
+    if (remember) {
+        auto stable=referenceSettings;
+        stable.remove("STRIPE");
+        auto phase=stable.value("PHASE").toObject();
+        phase.remove("ALPHA_RATIO");
+        stable["PHASE"]=phase;
+        stable["SOURCE"]=fingerprint;
+        stable["RADIUS"]=radius;
+        stable["MANIFEST"]=QFileInfo(manifest).absoluteFilePath();
+        QJsonArray centers;
+        QCryptographicHash inventory(QCryptographicHash::Sha256);
+        for (const auto &tile:inputs) {
+            centers.append(tile.corShift);
+            inventory.addData(tile.identity);
+        }
+        stable["COR_SHIFTS"]=centers;
+        session.geometry=jsonFingerprint(stable).toLatin1();
+        session.pipeline=jsonFingerprint(referenceSettings).toLatin1();
+        session.inventory=inventory.result();
+        const auto prior=cache->previous();
+        if (prior.geometry==session.geometry && prior.inventory==session.inventory &&
+            prior.pipeline==session.pipeline) {
+            fit=prior.fit;
+            validated=true;
+            fit.report["ORIGINAL_SECONDS"]=fit.report.value("SECONDS");
+            fit.report["REUSE"]="unchanged-tiles";
+            fit.report["SECONDS"]=0.;
+            fit.report["MATCHED_NOW"]=0;
+            fit.report["CACHED_PAIRS"]=qint64(fit.checks.size());
+        } else if (prior.geometry==session.geometry && prior.pipeline!=session.pipeline) {
+            QElapsedTimer timer;
+            timer.start();
+            validated=mosaic::validatePrevious(inputs,prior.fit,w,h,radius,stop);
+            if (validated) {
+                fit=prior.fit;
+                fit.report["ORIGINAL_SECONDS"]=fit.report.value("SECONDS");
+                fit.report["REUSE"]="verified-overlaps";
+                fit.report["SECONDS"]=timer.elapsed()/1000.;
+                fit.report["MATCHED_NOW"]=0;
+                fit.report["CACHED_PAIRS"]=qint64(fit.checks.size());
+                log("Mosaic verified previous geometry at multiple heights on every overlap.");
+            } else {
+                log("Mosaic overlap check inconclusive. Recomputing registration.");
+            }
+        }
+    }
     if (!referencePath.isEmpty()) {
         require(mode == "auto", "Select either a registration reference or an explicit registration model.");
         fit = reuseRegistration(readJson(referencePath), fingerprint, inputs, tiles, w, h);
@@ -627,11 +757,17 @@ void stitchMosaic(const QString &manifest, const QString &output, const QString 
     } else if (mode=="mechanical") {
         fit.corrections.resize(inputs.size());
         fit.report={{"METHOD","mechanical"},{"STATUS","requested"},{"Z_MODE","measured"}};
-    } else if (mode!="xy" && (multiHeight || mode!="auto")) {
-        fit=mosaic::registerVolumes(inputs,w,radius,mode,stop,log);
-    } else {
-        fit=mosaic::registerTiles(inputs,w,radius,stop,log);
+    } else if (!validated && mode!="xy" && (multiHeight || mode!="auto")) {
+        fit=mosaic::registerVolumes(inputs,w,radius,mode,stop,log,matching);
+    } else if (!validated) {
+        fit=mosaic::registerTiles(inputs,w,radius,stop,log,matching);
     }
+    if (remember && !validated && fit.report["STATUS"]=="registered" && fit.warning.isEmpty()) {
+        session.fit=fit;
+        cache->remember(std::move(session));
+    }
+    if (fit.report.value("CACHED_PAIRS").toInt())
+        log(QString("Mosaic reused %1 neighbour pairs.").arg(fit.report.value("CACHED_PAIRS").toInt()));
     checkStop(&stop);
     if (!fit.warning.isEmpty()) log("Mosaic registration warning: " + fit.warning);
     QVector<mosaic::Placement> placements;
@@ -788,56 +924,9 @@ void stitchMosaic(const QString &manifest, const QString &output, const QString 
             log("Mosaic registration report saved.");
             return;
         }
-        constexpr int rowMemory=256*1024*1024;
-        const int blockRows=int(std::clamp<qint64>(rowMemory/(2*sizeof(float)*qint64(outW)),1,outH));
-        mosaic::Fuser fuser(w, h, radius, feather, c.overlap, stop, fit.geometry);
-        QElapsedTimer fusionTimer;
-        fusionTimer.start();
-        qint64 producerNanos = 0;
-        qint64 outputNanos = 0;
-        log(QString("Mosaic fusion: %1 row(s) per block, 2 GiB slice cache, %2 output planes.")
-                .arg(blockRows).arg(outZ));
-        for (int z=0;z<outZ;++z) {
-            checkStop(&stop);
-            QString error;
-            const QString path=QDir(output).filePath(QString("Slice_%1.tif").arg(z+1,7,10,QLatin1Char('0')));
-            const auto rows=[&](int y0) {
-                checkStop(&stop);
-                QElapsedTimer timer;
-                timer.start();
-                const int rowCount=std::min(blockRows,outH-y0);
-                cv::Mat sum=cv::Mat::zeros(rowCount,outW,CV_32F);
-                cv::Mat weights=cv::Mat::zeros(rowCount,outW,CV_32F);
-                fuser.accumulate(inputs, placements, lo, y0, firstZ+z, sum, weights);
-                checkStop(&stop);
-                fuser.normalize(sum,weights);
-                checkStop(&stop);
-                producerNanos += timer.nsecsElapsed();
-                return sum;
-            };
-            QElapsedTimer timer;
-            timer.start();
-            const qint64 previousProducerNanos = producerNanos;
-            if (!writeFloatTiff(path, outW, outH, rows, &error))
-                throw std::runtime_error(QString("Could not save Mosaic slice %1 (%2).").arg(path, error).toStdString());
-            outputNanos += timer.nsecsElapsed() - (producerNanos - previousProducerNanos);
-            report["WRITTEN_SLICES"]=z+1;
-            if (z%32==0 || z==outZ-1) {
-                writeJson(reportPath,report);
-                log(QString("Mosaic saved %1/%2 slices (%3 x %4), elapsed=%5 s.")
-                        .arg(z+1).arg(outZ).arg(outW).arg(outH)
-                        .arg(fusionTimer.elapsed()/1000.,0,'f',1));
-            }
-        }
-        report["FUSION_SECONDS"] = fusionTimer.elapsed() / 1000.0;
-        const auto stats = fuser.readStats();
-        report["FUSION_TIMING"] = QJsonObject{
-            {"TILE_READ_SECONDS", stats.nanoseconds * 1.e-9},
-            {"RESAMPLE_SECONDS", (producerNanos - stats.nanoseconds) * 1.e-9},
-            {"TIFF_WRITE_SECONDS", outputNanos * 1.e-9},
-            {"TILE_SLICES_READ", stats.slices},
-            {"TILE_SLICES_READ_IN_PARALLEL", stats.parallelReads},
-            {"TILE_SLICE_CACHE_HITS", stats.cacheHits}};
+        mosaic::fuseToDisk({inputs,placements,w,h,outW,outH,firstZ,outZ,lo,radius,feather,
+                            c.overlap,fit.geometry,output,processing},stop,log,report,
+                           [&](int){writeJson(reportPath,report);});
         report["COMPLETED"] = true;
         writeJson(reportPath, report);
         log("Mosaic fusion completed.");

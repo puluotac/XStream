@@ -177,7 +177,7 @@ void consensus(Edge &edge,int width)
 } // namespace
 
 void match(Edge &edge,const DiskTile &a,const DiskTile &b,int width,double radius,
-           const std::atomic_bool &stop)
+           const std::atomic_bool &stop,const Matching &opts)
 {
     const int height=int(a.files.size());
     const auto d=b.origin-a.origin;
@@ -222,6 +222,11 @@ void match(Edge &edge,const DiskTile &a,const DiskTile &b,int width,double radiu
         return bandpass(m,half,w);
     };
     int last=-1;
+    const auto eachPatch=[&](auto body) {
+        const cv::Range range(0,int(patches.size()));
+        if (opts.prepareOnly) body(range); // Keep the background worker at one CPU thread.
+        else cv::parallel_for_(range,body);
+    };
     for (double fraction : {.12,.30,.50,.70,.88}) {
         checkStop(stop);
         if (end<start) break;
@@ -236,7 +241,7 @@ void match(Edge &edge,const DiskTile &a,const DiskTile &b,int width,double radiu
         for (int slot=0;slot<3;++slot) {
             checkStop(stop);
             const auto crops=read(a.files[za+(slot-1)*w.stride],refAreas);
-            cv::parallel_for_(cv::Range(0,int(patches.size())),[&](cv::Range range){
+            eachPatch([&](cv::Range range){
                 for (int k=range.start;k<range.end;++k) {
                     auto &p=patches[k];
                     p.ref[slot]=filtered(crops[k],w.half);
@@ -247,14 +252,14 @@ void match(Edge &edge,const DiskTile &a,const DiskTile &b,int width,double radiu
         for (int z=-half;z<=half;++z) {
             checkStop(stop);
             const auto crops=read(b.files[zb+z],targetAreas);
-            cv::parallel_for_(cv::Range(0,int(patches.size())),[&](cv::Range range){
+            eachPatch([&](cv::Range range){
                 for (int k=range.start;k<range.end;++k) {
                     auto &p=patches[k];
                     p.target[z+half]=filtered(crops[k],w.half+w.search);
                 }
             });
         }
-        cv::parallel_for_(cv::Range(0,int(patches.size())),[&](cv::Range range){
+        eachPatch([&](cv::Range range){
             for (int k=range.start;k<range.end;++k) {
                 auto &p=patches[k];
                 p.tie={};

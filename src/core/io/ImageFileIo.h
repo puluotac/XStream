@@ -10,6 +10,9 @@ namespace ct
 {
 
 cv::Mat readImageFile(const QString& filePath);
+// Reuse a privately owned buffer for native slices. Other encodings use the
+// normal decoder. Validate type and dimensions at the consumer.
+cv::Mat readTiffPlane(const QString &path, cv::Mat buffer);
 std::vector<cv::Mat> readFloatImageRegions(const QString& path, cv::Size size,
                                            const std::vector<cv::Rect>& regions);
 bool writeImageFile(const QString& filePath, const cv::Mat& image, QString* errorMessage = nullptr);

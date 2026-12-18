@@ -1,5 +1,6 @@
 #include "ui/MainWindow.h"
 #include "core/stitch/Mosaic.h"
+#include "core/stitch/MosaicPairs.h"
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QDir>
@@ -15,11 +16,35 @@
 #include <QCoreApplication>
 #include <QFile>
 #include <QJsonDocument>
+#ifdef Q_OS_WIN
+#include <qt_windows.h>
+#endif
 #include "core/common/SliceGeometry.h"
 
 namespace ct {
+namespace {
+class BackgroundIoPriority
+{
+public:
+#ifdef Q_OS_WIN
+    BackgroundIoPriority()
+        : lowered_(SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN)!=0) {}
+    ~BackgroundIoPriority()
+    {
+        if (lowered_) SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
+    }
+private:
+    bool lowered_;
+#endif
+};
+} // namespace
+
 QWidget* MainWindow::createMosaicReconstructionPage()
 {
+    mosaicPairWorker_.setMaxThreadCount(1);
+    mosaicPairWorker_.setThreadPriority(QThread::LowPriority);
+    mosaicPairs_=std::make_shared<mosaic::PairCache>();
+    mosaicPairStop_=std::make_shared<std::atomic_bool>(false);
     auto* page = new QWidget;
     auto* form = new QFormLayout(page);
     form->setRowWrapPolicy(QFormLayout::WrapLongRows);
@@ -45,6 +70,38 @@ QWidget* MainWindow::createMosaicReconstructionPage()
     auto* scroll = new QScrollArea; scroll->setObjectName(QStringLiteral("mosaicReconstructionPage")); scroll->setWidgetResizable(true); scroll->setWidget(page); return scroll;
 }
 
+void MainWindow::submitMosaicNeighbours(const QString &projection,const QString &output)
+{
+    const QDir tile(projection);
+    if (!mosaicPairStop_ || mosaicReconBusy_ || projection.isEmpty() || !tile.dirName().startsWith("Tile_") ||
+        QDir(output)!=QDir(tile.filePath("Recon"))) return;
+    auto root=tile;
+    if (!root.cdUp()) return;
+    const auto manifest=root.absoluteFilePath("mosaic_manifest.json");
+    if (!QFileInfo::exists(manifest)) return;
+    const auto dir=tile.dirName();
+    const double radius=mosaicReconRadius_->value();
+    const auto cancel=mosaicPairStop_;
+    const auto pairs=mosaicPairs_;
+    // At most one low priority CPU matcher. Never block the reconstruction
+    // queue or make a failed speculative match fail a successful scan.
+    mosaicPairWorker_.start([this,manifest,dir,radius,cancel,pairs] {
+        const BackgroundIoPriority priority;
+        QString message;
+        QElapsedTimer timer;
+        timer.start();
+        try {
+            const auto count=prepareMosaicPairs(manifest,dir,radius,*pairs,*cancel);
+            if (count) message=QString("Mosaic %1: prepared %2 neighbour match(es) in %3 s.")
+                .arg(dir).arg(count).arg(timer.elapsed()/1000.,0,'f',1);
+        } catch (const std::exception &e) {
+            message=QString("Mosaic %1: deferred matching to final registration (%2).").arg(dir,QString::fromUtf8(e.what()));
+        }
+        if (!message.isEmpty() && !cancel->load())
+            QMetaObject::invokeMethod(this,[this,message] { if (!shuttingDown_) appendLog(message); },Qt::QueuedConnection);
+    });
+}
+
 void MainWindow::startMosaicReconstruction()
 {
     if (shuttingDown_ || mosaicReconBusy_) return;
@@ -54,6 +111,19 @@ void MainWindow::startMosaicReconstruction()
     const QString output = QDir(QFileInfo(manifest).absolutePath()).filePath(QStringLiteral("MosaicRecon_R%1").arg(radius));
     if (QFileInfo::exists(output)) { mosaicReconStatus_->setText(QStringLiteral("Output already exists. Move it or choose another R: %1").arg(output)); return; }
     QJsonObject processing{{"RECONSTRUCTION_RADIUS_PX", radius}, {"RECONSTRUCTION_FEATHER_PX", 0.0}};
+    if (ctRunning_ || mosaicRunning_ || controller_.isBusy() || !reconQueuePaths_.isEmpty()) {
+        processing["FUSION_BACKEND"]="cpu";
+        processing["SLICE_CACHE_MIB"]=2048;
+        processing["READ_THREADS"]=2;
+        processing["WRITE_QUEUE_BLOCKS"]=2;
+        processing["TIFF_WRITERS"]=1;
+        processing["MATCH_WORKERS"]=1;
+    }
+    // Stop speculative work without waiting on the UI. Any unfinished edge
+    // is refitted during the complete global solve, using the current R.
+    mosaicPairStop_->store(true);
+    mosaicPairWorker_.clear();
+    mosaicPairStop_=std::make_shared<std::atomic_bool>(false);
     if (mosaicReconThread_.joinable()) mosaicReconThread_.join(); mosaicReconCancel_.store(false); mosaicReconBusy_ = true; mosaicReconStartButton_->setEnabled(false); mosaicReconStopButton_->setEnabled(true); mosaicReconStatus_->setText(QStringLiteral("Mosaic reconstruction running...\nOutput: %1").arg(output));
     // A coverage preview can start independently while a formal volume is being saved.
     // Its generation counter must never discard this worker's completion callback.
@@ -66,7 +136,7 @@ void MainWindow::startMosaicReconstruction()
                     mosaicReconStatus_->setText(line);
                     appendLog(QStringLiteral("Mosaic recon: ") + line);
                 }, Qt::QueuedConnection);
-            }, processing);
+            }, processing,mosaicPairs_.get());
         }
         catch (const std::exception& e) { error = QString::fromUtf8(e.what()); }
         QMetaObject::invokeMethod(this, [this, error, output] {

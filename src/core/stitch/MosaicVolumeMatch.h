@@ -27,5 +27,5 @@ struct Edge
 };
 
 void match(Edge &edge, const DiskTile &a, const DiskTile &b, int width,
-           double radius, const std::atomic_bool &stop);
+           double radius, const std::atomic_bool &stop,const Matching &opts);
 } // namespace ct::mosaic::volume

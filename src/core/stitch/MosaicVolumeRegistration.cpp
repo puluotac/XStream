@@ -1,4 +1,5 @@
 #include "core/stitch/MosaicVolumeMatch.h"
+#include "core/stitch/MosaicPairs.h"
 
 #include <QDir>
 #include <QElapsedTimer>
@@ -342,11 +343,11 @@ QString label(const DiskTile &t) {return QFileInfo(t.directory).dir().dirName();
 } // namespace
 
 Registration registerVolumes(const QVector<DiskTile> &input,int width,double radius,const QString &mode,
-                             const std::atomic_bool &stop,const MosaicLog &log)
+                             const std::atomic_bool &stop,const MosaicLog &log,const Matching &opts)
 {
     checkStop(stop);
     const int n=int(input.size());
-    if (n<2 || width<128) return registerTiles(input,width,radius,stop,log);
+    if (n<2 || width<128) return registerTiles(input,width,radius,stop,log,opts);
     QElapsedTimer timer;
     timer.start();
     std::map<Cell,int> order,index;
@@ -372,16 +373,14 @@ Registration registerVolumes(const QVector<DiskTile> &input,int width,double rad
             edges.push_back(std::move(e));
         }
     log(QString("Mosaic 3D registration: %1 tiles, %2 neighbours.").arg(n).arg(edges.size()));
-    int done=0;
-    for (auto &e : edges) {
-        checkStop(stop);
-        volume::match(e,tiles[e.i],tiles[e.j],width,radius,stop);
-        ++done;
+    const auto stats=matchPairs(tiles,edges,opts,radius,true,stop,[&](Edge &e,const DiskTile &a,const DiskTile &b) {
+        volume::match(e,a,b,width,radius,stop,opts);
+    },[&](const Edge &e,int done) {
         if (edges.size()<=20 || done%10==0 || done==int(edges.size()) || !e.rejected.isEmpty())
             log(QString("Mosaic 3D matching %1/%2: %3 - %4, %5 accepted patches. %6")
                 .arg(done).arg(edges.size()).arg(label(tiles[e.i]),label(tiles[e.j]))
                 .arg(e.points.size()).arg(e.rejected));
-    }
+    });
     checkStop(stop);
     Registration result;
     result.volumetric=true;
@@ -389,6 +388,9 @@ Registration registerVolumes(const QVector<DiskTile> &input,int width,double rad
     auto &r=result.report;
     r={{"METHOD","motor-seeded-volume-ncc"},{"MIN_NCC",volume::minNcc},{"HUBER_PX",huber},
        {"REQUESTED_MODEL",mode},{"MAX_TILT_DEG",.5},{"MAX_ROTATION_DEG",2.}};
+    for (const auto &key:stats.keys()) r[key]=stats.value(key);
+    r["NCC_SEARCH"]="full";
+    if (opts.prepareOnly) return result;
     Components components(n);
     Fit fit;
     Model selected=Axial;
@@ -443,6 +445,10 @@ Registration registerVolumes(const QVector<DiskTile> &input,int width,double rad
         else {
             ++used;
             if (e.axis=="Z") ++acrossZ;
+            std::vector<Registration::CheckPoint> check;
+            for (const auto &p:e.points)
+                check.push_back({original[e.i],original[e.j],p.sample,p.a,p.b});
+            result.checks.push_back(std::move(check));
             std::vector<double> scores;
             for (const auto &p : e.points) scores.push_back(p.score);
             const auto residuals=errors(e,tiles,fit);

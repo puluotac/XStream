@@ -1,16 +1,23 @@
 #include "core/common/SliceGeometry.h"
+#include "core/recon/GpuWorkPriority.h"
 #include "core/stitch/MosaicFusion.h"
+#include "core/stitch/MosaicPairs.h"
+#include "core/stitch/MosaicPipeline.h"
 #include "core/io/ImageFileIo.h"
 
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QTemporaryDir>
+#include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
+#include <cuda_runtime_api.h>
 #include <cmath>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 
 namespace
@@ -120,6 +127,27 @@ void resampling(const QString &out, bool warped = false)
     const auto stitched=ct::readImageFile(target);
     expect(stitched.size()==size && stitched.type()==CV_32F &&
            cv::norm(stitched,whole,cv::NORM_INF)<1.e-4,"Row blocks introduced seams");
+    if (!warped) {
+        // The previous FBP writer used OpenCV's multi-strip float TIFFs.
+        // The fast reader must preserve their values and reuse its buffer.
+        const auto legacyPath=out+"/Legacy.tiff";
+        std::vector<uchar> encoded;
+        expect(cv::imencode(".tiff",whole,encoded,{cv::IMWRITE_TIFF_COMPRESSION,1}),"Legacy float TIFF encode failed");
+        QFile file(legacyPath);
+        expect(file.open(QFile::WriteOnly) &&
+               file.write(reinterpret_cast<const char *>(encoded.data()),encoded.size())==qint64(encoded.size()),
+               "Cannot write legacy float TIFF");
+        file.close();
+        cv::Mat reusable(whole.size(),CV_32F);
+        const auto storage=reusable.data;
+        const auto decoded=ct::readTiffPlane(legacyPath,std::move(reusable));
+        expect(decoded.data==storage && cv::norm(decoded,whole,cv::NORM_INF)==0.,
+               "Legacy float TIFF did not use the contiguous-strip path");
+        const std::vector<cv::Rect> regions{{6,8,17,77},{183,205,37,54}};
+        const auto crops=ct::readFloatImageRegions(legacyPath,whole.size(),regions);
+        expect(crops.size()==regions.size() && cv::norm(crops[0],whole(regions[0]),cv::NORM_INF)==0. &&
+               cv::norm(crops[1],whole(regions[1]),cv::NORM_INF)==0.,"Legacy float TIFF window differs");
+    }
     for (int y=70;y<160;++y) for (int x=72;x<160;++x)
         expect(std::abs(stitched.at<float>(y,x)-truth(origin+cv::Vec3d(x,y,z)))<(warped ? .003 : 1.e-4),
                "Wrong tilted trilinear sampling");
@@ -128,6 +156,53 @@ void resampling(const QString &out, bool warped = false)
         return y==0 ? block(y,17) : cv::Mat();
     });
     expect(!wrote && !QFile::exists(partial),"Failed slice was published as a complete TIFF");
+}
+
+void gpuHandoff(const QString &root)
+{
+    int devices=0;
+    if (cudaGetDeviceCount(&devices)!=cudaSuccess || devices==0) {
+        std::cout<<"Skipping GPU handoff on a machine without CUDA.\n";
+        return;
+    }
+    const int width=512,height=16;
+    expect(QDir().mkpath(root+"/CPU") && QDir().mkpath(root+"/Handoff"),"Cannot create GPU test directories");
+    const QString source=root+"/Float.tif";
+    cv::Mat image(width,width,CV_32F);
+    cv::RNG(318321).fill(image,cv::RNG::UNIFORM,-1.,1.);
+    expect(ct::writeImageFile(source,image),"Cannot write GPU test plane");
+    ct::mosaic::DiskTile input;
+    input.directory=root;
+    input.origin=cv::Vec3d(-.412,1.625,0.);
+    for (int z=0;z<height;++z) input.files.append(source);
+    const QVector<ct::mosaic::DiskTile> tiles{input};
+    const auto pose=ct::mosaic::placement(input,{},width,height,false);
+    const QVector<ct::mosaic::Placement> poses{pose};
+    ct::mosaic::FusionJob job{tiles,poses,width,height,width+3,width+3,0,height,{},255.5,48.,.25,{},root+"/CPU",
+        {{"FUSION_BACKEND","cpu"},{"WRITE_QUEUE_BLOCKS",1},{"TIFF_WRITERS",1},{"PREFETCH_BLOCKS",1}}};
+    std::atomic_bool stop{false};
+    const auto log=[](const QString &){};
+    const auto checkpoint=[](int){};
+    QJsonObject baseline,actual;
+    ct::mosaic::fuseToDisk(job,stop,log,baseline,checkpoint);
+    job.output=root+"/Handoff";
+    job.options["FUSION_BACKEND"]="auto";
+    std::optional<ct::ForegroundGpuWork> foreground;
+    ct::mosaic::fuseToDisk(job,stop,log,actual,[&](int saved){
+        if (saved==1) foreground.emplace();
+    });
+    foreground.reset();
+    const auto timing=actual["FUSION_TIMING"].toObject();
+    expect(actual["WRITTEN_SLICES"].toInt()==height,"GPU handoff lost an output plane");
+    expect(timing["BACKEND"]=="CUDA+CPU" && timing["GPU_BLOCKS"].toInt()>0 &&
+           timing["CPU_BLOCKS"].toInt()>0 && timing["GPU_FALLBACK"]=="GPU reserved for CT reconstruction.",
+           "GPU fusion did not yield to the reconstruction");
+    for (int i=1;i<=height;++i) {
+        const auto name=QString("/Slice_%1.tif").arg(i,7,10,QLatin1Char('0'));
+        QFile a(root+"/CPU"+name),b(root+"/Handoff"+name);
+        expect(a.open(QIODevice::ReadOnly) && b.open(QIODevice::ReadOnly) && a.readAll()==b.readAll(),
+               "GPU handoff changed the Float32 TIFF");
+    }
 }
 
 void grid(const QString &root)
@@ -188,10 +263,32 @@ void grid(const QString &root)
                    {"ORIGIN_CONTROLLER_UM",QJsonArray{0,0,0}},{"TILES",grid}});
     const auto log=[](const QString &s){std::cout<<s.toStdString()<<'\n';};
     std::atomic_bool stop{false};
+    // Simulate a snake acquisition. Only the first two reconstructions have
+    // finished. Their array indices change when the rest of the grid arrives.
+    const auto complete=readJson(path);
+    auto early=complete;
+    early["COMPLETED"]=false;
+    early["TILES"]=QJsonArray{grid.at(grid.size()-1),grid.at(grid.size()-2)};
+    ct::mosaic::PairCache cache;
+    writeJson(path,early);
+    expect(ct::prepareMosaicPairs(path,"Tile_0002",128,cache,stop)==1,"Did not pre-match completed neighbours");
+    expect(ct::prepareMosaicPairs(path,"Tile_0001",128,cache,stop)==0,"Did not reuse a finished pair");
+    expect(readJson(path)==early,"Pre-registration modified the partial acquisition");
+    writeJson(path,complete);
     ct::stitchMosaic(path,output,"Recon",stop,log,{{"RECONSTRUCTION_RADIUS_PX",128},
-                     {"OUTPUT_FIRST_SLICE",40},{"OUTPUT_SLICE_COUNT",3}});
+                     {"OUTPUT_FIRST_SLICE",40},{"OUTPUT_SLICE_COUNT",3}},&cache);
     const auto result=readJson(output+"/reconstruction.json");
     const auto report=result["REGISTRATION"].toObject();
+    expect(report["CACHED_PAIRS"].toInt()==1,"Incorrect number of early matches");
+    const auto fromCache=root+"/FromCache";
+    ct::stitchMosaic(path,fromCache,"Recon",stop,log,{{"RECONSTRUCTION_RADIUS_PX",128},
+                     {"OUTPUT_FIRST_SLICE",40},{"OUTPUT_SLICE_COUNT",3},{"SLICE_CACHE_MIB",2},
+                     {"CANVAS_MIB",1},{"WRITE_QUEUE_BLOCKS",1},{"PREFETCH_BLOCKS",1}},&cache);
+    const auto check=readJson(fromCache+"/reconstruction.json");
+    expect(check["REGISTRATION"].toObject()["CACHED_PAIRS"].toInt()==33 && result["TILES"]==check["TILES"],
+           "Global solve from the cached observations changed the geometry");
+    expect(cv::norm(ct::readImageFile(output+"/Slice_0000001.tif"),ct::readImageFile(fromCache+"/Slice_0000001.tif"),
+                    cv::NORM_INF)<1.e-5,"Small-block queue produced different values");
     expect(result["COMPLETED"].toBool() && result["WRITTEN_SLICES"].toInt()==3 &&
            report["STATUS"]=="registered" && report["ACCEPTED_PAIRS"].toInt()==33 &&
            report["ACCEPTED_Z_PAIRS"].toInt()==9,"3x3x2 volume graph failed");
@@ -218,6 +315,36 @@ void grid(const QString &root)
     const auto expected=world[origin[2].toInt()+17](cv::Rect(236,236,27,27));
     expect(cv::norm(overlap,expected)/cv::norm(expected)<.45,"Known overlap reconstruction is wrong");
 
+    // Changing one input file invalidates only the observations incident
+    // to its tile. Touch the timestamp so the known geometry is unchanged.
+    {
+        const auto tile=grid.first().toObject().value("DIRECTORY").toString();
+        QFile f(root+'/'+tile+"/Recon/Slice_0000.tiff");
+        expect(f.open(QIODevice::ReadWrite) &&
+               f.setFileTime(f.fileTime(QFileDevice::FileModificationTime).addSecs(2),
+                             QFileDevice::FileModificationTime),"Cannot touch cache fixture");
+    }
+    const auto refreshed=root+"/Refreshed";
+    ct::stitchMosaic(path,refreshed,"Recon",stop,log,{{"RECONSTRUCTION_RADIUS_PX",128},
+                     {"OUTPUT_FIRST_SLICE",40},{"OUTPUT_SLICE_COUNT",3},{"REGISTRATION_ONLY",true}},&cache);
+    const auto updated=readJson(refreshed+"/reconstruction.json");
+    expect(updated["REGISTRATION"].toObject()["CACHED_PAIRS"].toInt()==30 &&
+               updated["TILES"]==result["TILES"],"Modified source did not invalidate the dependent pairs");
+
+    // The session can retain a verified solution only for stable geometry.
+    for (const auto &entry:grid) {
+        const auto file=root+'/'+entry.toObject().value("DIRECTORY").toString()+"/Recon/reconstruction.json";
+        auto update=record;
+        auto actual=update["ACTUAL_PARAMETERS"].toObject();
+        actual["STRIPE"]=QJsonObject{{"ENABLE",true},{"SIGMA_PX",5}};
+        update["ACTUAL_PARAMETERS"]=actual;
+        writeJson(file,update);
+    }
+    const auto filtered=root+"/Filtered";
+    ct::stitchMosaic(path,filtered,"Recon",stop,log,
+                     {{"RECONSTRUCTION_RADIUS_PX",128},{"REGISTRATION_ONLY",true}},&cache);
+    const auto verified=readJson(filtered+"/reconstruction.json")["REGISTRATION"].toObject();
+    expect(verified["REUSE"]=="verified-overlaps","Equivalent geometry not verified after a filter change");
     // Alpha belongs to each reconstruction. A repeat on the same scan can
     // reuse the verified geometry, even if the output gray values change.
     for (const auto &entry : grid) {
@@ -254,39 +381,46 @@ void grid(const QString &root)
     }
     expect(rejected && !QDir(root + "/Wrong").exists(), "Registration from another scan was accepted");
 
-    const QString cancelledOutput = root + "/Cancelled";
-    bool cancelled = false;
-    try {
-        ct::stitchMosaic(path, cancelledOutput, "Recon", stop, [&](const QString &message) {
-            if (message.startsWith("Mosaic saved 1/")) stop.store(true);
-        }, options);
-    } catch (const std::runtime_error &error) {
-        cancelled = QString::fromUtf8(error.what()).contains("stopped by user");
-    }
-    stop.store(false);
-    const auto stoppedRecord = readJson(cancelledOutput + "/reconstruction.json");
-    expect(cancelled && !stoppedRecord.value("COMPLETED").toBool()
-               && stoppedRecord.value("WRITTEN_SLICES").toInt() == 1
-               && !stoppedRecord.value("ERROR").toString().isEmpty()
-               && QDir(cancelledOutput).entryList({"Slice_*.tif"}, QDir::Files).size() == 1,
-           "Cancellation did not retain the complete output slice and incomplete record");
+    for (const int writers : {1,2}) {
+        auto writing = options;
+        writing["TIFF_WRITERS"] = writers;
+        const QString cancelledOutput = root + QString("/Cancelled%1").arg(writers);
+        bool cancelled = false;
+        try {
+            ct::stitchMosaic(path, cancelledOutput, "Recon", stop, [&](const QString &message) {
+                if (message.startsWith("Mosaic saved 1/")) stop.store(true);
+            }, writing);
+        } catch (const std::runtime_error &error) {
+            cancelled = QString::fromUtf8(error.what()).contains("stopped by user");
+        }
+        stop.store(false);
+        const auto stoppedRecord = readJson(cancelledOutput + "/reconstruction.json");
+        expect(cancelled && !stoppedRecord.value("COMPLETED").toBool()
+                   && stoppedRecord.value("WRITTEN_SLICES").toInt() == 1
+                   && stoppedRecord["FUSION_TIMING"].toObject()["TIFF_WRITERS"].toInt() == writers
+                   && !stoppedRecord.value("ERROR").toString().isEmpty()
+                   && QDir(cancelledOutput).entryList(QDir::Files | QDir::Hidden).size() == 2,
+               "Cancellation left a staging file or lost the published slice");
 
-    const QString blockedOutput = root + "/Blocked";
-    bool writeRejected = false;
-    try {
-        ct::stitchMosaic(path, blockedOutput, "Recon", stop, [&](const QString &message) {
-            if (message.startsWith("Mosaic fusion:"))
-                expect(QDir(blockedOutput).mkdir("Slice_0000001.tif"), "Cannot arrange a blocked TIFF path");
-        }, options);
-    } catch (const std::runtime_error &error) {
-        writeRejected = QString::fromUtf8(error.what()).contains("Slice_0000001.tif (")
-            && !QString::fromUtf8(error.what()).endsWith("().");
+        const QString blockedOutput = root + QString("/Blocked%1").arg(writers);
+        bool writeRejected = false;
+        try {
+            ct::stitchMosaic(path, blockedOutput, "Recon", stop, [&](const QString &message) {
+                if (message.startsWith("Mosaic fusion:"))
+                    expect(QDir(blockedOutput).mkdir("Slice_0000001.tif"), "Cannot arrange a blocked TIFF path");
+            }, writing);
+        } catch (const std::runtime_error &error) {
+            writeRejected = QString::fromUtf8(error.what()).contains("Slice_0000001.tif (")
+                && !QString::fromUtf8(error.what()).endsWith("().");
+        }
+        const auto blockedRecord = readJson(blockedOutput + "/reconstruction.json");
+        expect(writeRejected && !blockedRecord.value("COMPLETED").toBool()
+                   && blockedRecord.value("WRITTEN_SLICES").toInt(-1) == 0
+                   && blockedRecord["FUSION_TIMING"].toObject()["TIFF_WRITERS"].toInt() == writers
+                   && blockedRecord.value("ERROR").toString().contains("Slice_0000001.tif")
+                   && QDir(blockedOutput).entryList(QDir::Files | QDir::Hidden).size() == 1,
+               "A TIFF write failure lost its error or published an out-of-order slice");
     }
-    const auto blockedRecord = readJson(blockedOutput + "/reconstruction.json");
-    expect(writeRejected && !blockedRecord.value("COMPLETED").toBool()
-               && blockedRecord.value("WRITTEN_SLICES").toInt(-1) == 0
-               && blockedRecord.value("ERROR").toString().contains("Slice_0000001.tif"),
-           "A TIFF write failure lost its path or underlying error");
 
     auto separated = readJson(path);
     QJsonArray separatedGrid;
@@ -324,6 +458,7 @@ int main(int argc,char **argv)
         coverage();
         resampling(temporary.filePath("resample"));
         resampling(temporary.filePath("resample_distortion"), true);
+        gpuHandoff(temporary.filePath("gpu_handoff"));
         grid(temporary.filePath("grid"));
         return 0;
     } catch (const std::exception &e) {

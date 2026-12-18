@@ -89,12 +89,19 @@ double mosaicCellRadius(const std::array<cv::Point2d,4> &cyclicCenters);
 
 using MosaicLog = std::function<void(const QString &)>;
 
+namespace mosaic { class PairCache; }
+
+// Only completed, neighbouring tile reconstructions are sampled. Acquisition
+// may still be extending the manifest. No volume or manifest is written.
+int prepareMosaicPairs(const QString &manifest,const QString &tileDirectory,double radius,
+                       mosaic::PairCache &cache,const std::atomic_bool &stop);
+
 // manifest: immutable acquisition plan. All input directories must contain
 // reconstruction.json with STATUS=done and ACTUAL_PARAMETERS and unwindowed float32 TIFF slices.
-// Measured positions seed the global XY rigid fit. The resulting correction
-// is frozen across all slices. Z placement remains in motor coordinates.
+// Matching is seeded by measured positions. The complete fit (including
+// across-height constraints for a volume) is frozen across all slices.
 void stitchMosaic(const QString &manifest, const QString &output, const QString &tileReconName,
                   std::atomic_bool &stop, const MosaicLog &log,
-                  const QJsonObject &processing = {});
+                  const QJsonObject &processing = {},mosaic::PairCache *cache=nullptr);
 
 } // namespace ct

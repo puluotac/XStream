@@ -4,6 +4,7 @@
 #include "core/common/SliceGeometry.h"
 #include "core/cor/CorEstimatorFft.h"
 #include "core/io/FileProjectionSource.h"
+#include "core/io/ImageFileIo.h"
 #include "core/preprocess/ImageNormalizer.h"
 #include "core/preprocess/PaganinProcessor.h"
 #include "core/recon/GpuProjectionBatch.h"
@@ -598,6 +599,10 @@ struct ResolvedFlatGroup
 
 bool saveImageWithQtPath(const QString& filePath, const cv::Mat& image)
 {
+    // Float32 Mosaic tiles can go straight from the FBP chunk to disk.
+    // Keep the existing windowed 8/16-bit single-scan path unchanged.
+    if (image.type() == CV_32FC1)
+        return writeImageFile(filePath, image);
     const QString extension = QStringLiteral(".") + QFileInfo(filePath).suffix();
     std::vector<uchar> encoded;
     std::vector<int> params;

@@ -234,19 +234,19 @@ bool writeUncompressedGray32FloatTiff(const QString& filePath, const cv::Mat& im
     return file.flush();
 }
 
-// Fast path for the single-strip float TIFF produced by this application.
-// Full slices are read directly into their destination. Region reads map the
-// payload so the matcher can skip pixels outside its windows.
+// Both our single strip writer (IFD first) and older OpenCV/Libtiff output
+// (IFD after the pixels, one or more strips) can have a contiguous payload.
+// Never infer contiguity from the first and last strip alone.
 bool visitNativeFloatTiff(const QString& filePath,
                           const std::function<bool(QFile&, cv::Size, qint64, qint64)>& reader)
 {
     QFile file(filePath);
-    if (!file.open(QIODevice::ReadOnly) || file.size() < 16)
+    if (!file.open(QIODevice::ReadOnly) || file.size() < 16 ||
+        file.size()>std::numeric_limits<quint32>::max())
         return false;
-    const auto header = file.read(512);
-    const auto headerSize = static_cast<quint64>(header.size());
-    const auto *data = reinterpret_cast<const uchar *>(header.constData());
-    if (headerSize < 16 || data[0] != 'I' || data[1] != 'I' || data[2] != 42 || data[3] != 0)
+    auto header = file.read(512);
+    auto *data = reinterpret_cast<const uchar *>(header.constData());
+    if (header.size() < 16 || data[0] != 'I' || data[1] != 'I' || data[2] != 42 || data[3] != 0)
         return false;
     auto u16 = [&](quint64 p) -> quint16 {
         return quint16(data[p]) | (quint16(data[p + 1]) << 8);
@@ -255,14 +255,25 @@ bool visitNativeFloatTiff(const QString& filePath,
         return quint32(data[p]) | (quint32(data[p + 1]) << 8) | (quint32(data[p + 2]) << 16) |
             (quint32(data[p + 3]) << 24);
     };
-    const quint32 ifd = u32(4);
-    if (ifd < 8 || quint64(ifd) + 2 > headerSize) return false;
+    const quint64 offset = u32(4);
+    if (offset < 8 || offset+2>quint64(file.size())) return false;
+    const bool trailer = offset != 8;
+    if (trailer) {
+        const qint64 length = file.size()-qint64(offset);
+        if (length>1024*1024 || !file.seek(qint64(offset))) return false;
+        header=file.read(length);
+        if (header.size()!=length) return false;
+        data=reinterpret_cast<const uchar *>(header.constData());
+    }
+    const quint64 headerSize = quint64(header.size());
+    const quint64 ifd = trailer ? 0 : offset;
     const quint16 count = u16(ifd);
-    const auto metadataEnd = quint64(ifd) + 2 + static_cast<quint64>(count) * 12 + 4;
-    if (metadataEnd > headerSize) return false;
-    quint32 width = 0, height = 0, bits = 0, compression = 0, samples = 0, strip = 0, bytes = 0,
+    const auto metadataEnd = ifd + 2 + static_cast<quint64>(count) * 12 + 4;
+    if (metadataEnd > headerSize || u32(metadataEnd-4)!=0) return false;
+    quint32 width = 0, height = 0, bits = 0, compression = 0, samples = 0,
             sampleFormat = 0, rowsPerStrip = 0, photometric = kTiffPhotometricBlackIsZero,
             orientation = kTiffOrientationTopLeft;
+    quint64 offsets=0, counts=0;
     auto value = [&](quint64 p, quint16 type, quint32 n) -> quint32 {
         if (n != 1) return 0;
         if (type == kTiffTypeShort) return u16(p);
@@ -282,22 +293,45 @@ bool visitNativeFloatTiff(const QString& filePath,
         case kTiffTagPhotometricInterpretation: photometric = raw; break;
         case kTiffTagSamplesPerPixel: samples = raw; break;
         case kTiffTagOrientation: orientation = raw; break;
-        case kTiffTagStripOffsets: strip = raw; break;
+        case kTiffTagStripOffsets: offsets = p; break;
         case kTiffTagRowsPerStrip: rowsPerStrip = raw; break;
-        case kTiffTagStripByteCounts: bytes = raw; break;
+        case kTiffTagStripByteCounts: counts = p; break;
         case kTiffTagSampleFormat: sampleFormat = raw; break;
-        default: break;
+        case kTiffTagPlanarConfiguration: if (raw!=1) return false; break;
+        default: return false; // e.g. predictor, tile or transform tags
         }
     }
     if (width == 0 || height == 0 || width > INT_MAX || height > INT_MAX) return false;
     const quint64 expected = quint64(width) * height * sizeof(float);
     if (orientation != kTiffOrientationTopLeft || photometric != kTiffPhotometricBlackIsZero ||
-        file.size()>std::numeric_limits<quint32>::max() || bits != 32 || compression != kTiffCompressionNone ||
-        (samples != 0 && samples != 1) || sampleFormat != kTiffSampleFormatIeeeFloat ||
-        rowsPerStrip != height || strip < metadataEnd || bytes != expected ||
-        quint64(strip) + bytes > static_cast<quint64>(file.size()))
+        bits != 32 || compression != kTiffCompressionNone || samples != 1 ||
+        sampleFormat != kTiffSampleFormatIeeeFloat || !offsets || !counts || !rowsPerStrip ||
+        expected>quint64(file.size()))
         return false;
-    return reader(file, cv::Size(int(width),int(height)), strip, bytes);
+    const quint64 strips=1+(height-1)/rowsPerStrip;
+    const quint64 start=trailer ? 8 : metadataEnd;
+    if (start+expected!=(trailer ? offset : quint64(file.size()))) return false;
+    const auto checkTable = [&](quint64 p, bool positions) {
+        const auto type=u16(p+2);
+        if ((type!=kTiffTypeShort && type!=kTiffTypeLong) || u32(p+4)!=strips) return false;
+        const quint64 stride=type==kTiffTypeShort ? 2 : 4;
+        quint64 base=p+8;
+        if (strips*stride>4) {
+            const quint64 location=u32(base);
+            if (!trailer || location<offset+metadataEnd) return false;
+            base=location-offset;
+            if (base+strips*stride>headerSize) return false;
+        }
+        const auto stripSize=quint64(width)*sizeof(float)*rowsPerStrip;
+        for (quint64 i=0;i<strips;++i) {
+            const auto v=stride==2 ? u16(base+i*stride) : u32(base+i*stride);
+            if (v!=(positions ? start+i*stripSize : std::min(stripSize,expected-i*stripSize)))
+                return false;
+        }
+        return true;
+    };
+    if (!checkTable(offsets,true) || !checkTable(counts,false)) return false;
+    return reader(file,cv::Size(int(width),int(height)),qint64(start),qint64(expected));
 }
 
 } // namespace
@@ -358,14 +392,14 @@ bool writeFloatTiff(const QString& filePath, int width, int height, const FloatT
     return file.commit() || fail(file.errorString());
 }
 
-cv::Mat readImageFile(const QString& filePath)
+cv::Mat readTiffPlane(const QString &filePath, cv::Mat buffer)
 {
     if (isTiffPath(filePath)) {
-        cv::Mat native;
         if (visitNativeFloatTiff(filePath,[&](QFile &file, cv::Size size, qint64 offset, qint64 length) {
-            native.create(size,CV_32F);
-            return file.seek(offset) && file.read(reinterpret_cast<char *>(native.data), length) == length;
-        })) return native;
+            if (!buffer.isContinuous()) buffer.release();
+            buffer.create(size,CV_32F);
+            return file.seek(offset) && file.read(reinterpret_cast<char *>(buffer.data), length) == length;
+        })) return buffer;
     }
     QFile file(filePath);
     if (!file.open(QIODevice::ReadOnly))
@@ -379,13 +413,18 @@ cv::Mat readImageFile(const QString& filePath)
         return {};
     }
 
-    std::vector<uchar> buffer(encoded.begin(), encoded.end());
-    cv::Mat image = cv::imdecode(buffer, cv::IMREAD_UNCHANGED);
+    std::vector<uchar> compressed(encoded.begin(), encoded.end());
+    cv::Mat image = cv::imdecode(compressed, cv::IMREAD_UNCHANGED);
     if (!image.empty() && image.channels() > 1)
     {
         cv::cvtColor(image, image, cv::COLOR_BGR2GRAY);
     }
     return image;
+}
+
+cv::Mat readImageFile(const QString &path)
+{
+    return readTiffPlane(path,{});
 }
 
 std::vector<cv::Mat> readFloatImageRegions(const QString& path, cv::Size size,

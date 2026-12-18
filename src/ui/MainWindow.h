@@ -15,11 +15,14 @@
 #include <QMap>
 #include <QStringList>
 #include <QThread>
+#include <QThreadPool>
+#include <memory>
 #include <QProcess>
 #include <array>
 #include <thread>
 #include <atomic>
 #include "core/stitch/ProjectionPreview.h"
+#include "core/stitch/Mosaic.h"
 
 #include <opencv2/core.hpp>
 
@@ -191,6 +194,7 @@ private:
     QWidget* mosaicReconstructionPage_ = nullptr;
     QWidget* createMosaicReconstructionPage();
     void startMosaicReconstruction();
+    void submitMosaicNeighbours(const QString &projection,const QString &output);
     void stopMosaicReconstruction();
     void finishMosaicReconstruction(bool ok, const QString& message, const QString& output);
     void requestProjectionStitch(const QString& path, bool save);
@@ -211,6 +215,9 @@ private:
     QPushButton* mosaicReconStartButton_ = nullptr;
     QPushButton* mosaicReconStopButton_ = nullptr;
     std::thread mosaicReconThread_;
+    QThreadPool mosaicPairWorker_;
+    std::shared_ptr<mosaic::PairCache> mosaicPairs_;
+    std::shared_ptr<std::atomic_bool> mosaicPairStop_;
     std::atomic_bool mosaicReconCancel_{false};
     bool mosaicReconBusy_ = false;
     int mosaicPreviewReturnStage_ = -1;

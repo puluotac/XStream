@@ -1,5 +1,6 @@
 #include "core/stitch/MosaicRegistration.h"
 #include "core/stitch/MosaicGraph.h"
+#include "core/stitch/MosaicPairs.h"
 
 #include <QElapsedTimer>
 #include <QFileInfo>
@@ -295,7 +296,7 @@ std::vector<double> errors(const Edge &e, const QVector<DiskTile> &tiles, const 
 } // namespace
 
 Registration registerTiles(const QVector<DiskTile> &input, int width, double radius,
-                           const std::atomic_bool &stop, const MosaicLog &log)
+                           const std::atomic_bool &stop, const MosaicLog &log,const Matching &opts)
 {
     checkStop(stop);
     QElapsedTimer timer; timer.start();
@@ -337,19 +338,17 @@ Registration registerTiles(const QVector<DiskTile> &input, int width, double rad
             edges.push_back(std::move(e));
         }
     }
-    int done = 0;
     log(QString("Mosaic rigid XY registration: %1 tiles, %2 adjacent pairs.").arg(n).arg(edges.size()));
-    for (auto &e : edges)
-    {
-        checkStop(stop);
-        sampleEdge(e,tiles[e.i],tiles[e.j],width,cfg,stop);
+    auto stats=matchPairs(tiles,edges,opts,radius,false,stop,[&](Edge &e,const DiskTile &a,const DiskTile &b) {
+        sampleEdge(e,a,b,width,cfg,stop);
         filterEdge(e,width);
-        ++done;
+    },[&](const Edge &e,int done) {
         if (edges.size()<=10 || done%10==0 || done==int(edges.size()))
             log(QString("Mosaic matching %1/%2: %3 - %4, %5 accepted patches.")
                     .arg(done).arg(edges.size()).arg(name(e.i),name(e.j)).arg(e.points.size()));
-    }
-
+    });
+    for (const auto &key:stats.keys()) result.report[key]=stats.value(key);
+    if (opts.prepareOnly) return result;
     Components components(n);
     PoseList pose;
     const PoseList initial(n);
@@ -387,6 +386,14 @@ Registration registerTiles(const QVector<DiskTile> &input, int width, double rad
                          {"INLIERS",int(e.points.size())},{"ACCEPTED",e.rejected.isEmpty()}};
         if (e.rejected.isEmpty()) {
             ++used;
+            std::vector<Registration::CheckPoint> check;
+            for (const auto &p:e.points) {
+                const auto planes=e.sampled.at(p.sample-1).toArray();
+                const double h=(tiles[e.i].files.size()-1)*.5;
+                check.push_back({original[e.i],original[e.j],p.sample,
+                    Vec(p.a.x,p.a.y,planes.at(0).toInt()-h),Vec(p.b.x,p.b.y,planes.at(1).toInt()-h)});
+            }
+            result.checks.push_back(std::move(check));
             std::vector<double> scores;
             for (const auto &p : e.points) scores.push_back(p.score);
             info["MEDIAN_NCC"]=percentile(scores);

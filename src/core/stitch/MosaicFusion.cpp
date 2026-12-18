@@ -2,6 +2,9 @@
 #include "core/stitch/MosaicGraph.h"
 
 #include <QElapsedTimer>
+#include <QSemaphore>
+#include <exception>
+#include <memory>
 #include <vector>
 
 namespace ct::mosaic
@@ -67,13 +70,15 @@ cv::Vec2d axialRange(const Placement &pose, int height, double radius,
 }
 
 Fuser::Fuser(int width,int height,double radius,double feather,double overlap,
-             const std::atomic_bool &stop, const GeometryCorrection &geometry)
+             const std::atomic_bool &stop, const GeometryCorrection &geometry,
+             size_t cacheBytes,int readerCount)
     :width_(width),height_(height),halfWidth_((width-1)*.5),halfHeight_((height-1)*.5),
      axialFeather_(std::max(1.,height*overlap*.5)),radius_(radius),
      mask_(width,width,CV_32F),stop_(stop),
      geometry_(geometry),
-     cacheLimit_(size_t(2)*1024*1024*1024/(size_t(width)*width*sizeof(float)))
+     cacheLimit_(std::max<size_t>(1,cacheBytes/(size_t(width)*width*sizeof(float))))
 {
+    readers_.setMaxThreadCount(std::clamp(readerCount,1,16));
     cv::parallel_for_(cv::Range(0,width),[&](const cv::Range &rows) {
         for (int y=rows.start;y<rows.end;++y) {
             if (stop_.load()) return;
@@ -84,20 +89,31 @@ Fuser::Fuser(int width,int height,double radius,double feather,double overlap,
     });
 }
 
-void Fuser::evictOldest()
+cv::Mat Fuser::evictOldest()
 {
-    cache_.erase(recent_.back().key);
+    auto &entry=recent_.back();
+    cv::Mat reusable;
+    if (entry.plane.use_count()==1) reusable=std::move(*entry.plane);
+    cache_.erase(entry.key);
     recent_.pop_back();
+    return reusable;
+}
+
+void Fuser::trim(size_t bytes)
+{
+    cacheLimit_=std::min(cacheLimit_,std::max<size_t>(1,bytes/(size_t(width_)*width_*sizeof(float))));
+    while (recent_.size()>cacheLimit_) evictOldest();
 }
 
 void Fuser::cache(SliceKey key, cv::Mat plane, bool prefetched)
 {
     if (recent_.size() >= cacheLimit_) evictOldest();
-    recent_.push_front({key, std::move(plane), prefetched});
+    recent_.push_front({key, std::make_shared<cv::Mat>(std::move(plane)), prefetched});
     cache_.emplace(key, recent_.begin());
+    readStats_.peakPlanes=std::max(readStats_.peakPlanes,qint64(recent_.size()));
 }
 
-cv::Mat Fuser::slice(const DiskTile &tile,int tileIndex,int planeIndex)
+std::shared_ptr<const cv::Mat> Fuser::slice(const DiskTile &tile,int tileIndex,int planeIndex)
 {
     const SliceKey key{tileIndex,planeIndex};
     const auto found=cache_.find(key);
@@ -110,11 +126,13 @@ cv::Mat Fuser::slice(const DiskTile &tile,int tileIndex,int planeIndex)
     checkStop(stop_);
     QElapsedTimer timer;
     timer.start();
-    auto plane=readPlane(tile,planeIndex,width_);
+    auto buffer=recent_.size()>=cacheLimit_ ? evictOldest() : cv::Mat{};
+    if (!buffer.empty()) ++readStats_.reusedBuffers;
+    auto plane=readPlane(tile,planeIndex,width_,std::move(buffer));
     readStats_.nanoseconds += timer.nsecsElapsed();
     ++readStats_.slices;
-    if (cacheLimit_ != 0) cache(key, plane, false);
-    return plane;
+    cache(key,std::move(plane),false);
+    return recent_.front().plane;
 }
 
 void Fuser::prefetch(const QVector<DiskTile> &tiles, const std::vector<Slab> &batch)
@@ -131,21 +149,49 @@ void Fuser::prefetch(const QVector<DiskTile> &tiles, const std::vector<Slab> &ba
 
     // Reserve space before reading. Needed cache entries were moved to the
     // front, and the batch is no larger than the cache itself.
-    while (recent_.size() + missing.size() > cacheLimit_) evictOldest();
     QElapsedTimer timer;
     timer.start();
-    std::vector<cv::Mat> images(missing.size());
-    const int count = int(missing.size());
-    cv::parallel_for_(cv::Range(0, count), [&](const cv::Range &range) {
-        for (int k = range.start; k < range.end; ++k) {
-            checkStop(stop_);
-            const auto [tileIndex, planeIndex] = missing[k];
-            images[k] = readPlane(tiles[tileIndex], planeIndex, width_);
+    const int count=int(missing.size());
+    std::vector<cv::Mat> images(count);
+    int recycled=0;
+    while (recent_.size()+missing.size()>cacheLimit_) {
+        auto buffer=evictOldest();
+        if (!buffer.empty()) images[recycled++]=std::move(buffer);
+    }
+    readStats_.reusedBuffers+=recycled;
+    // Dedicated workers avoid nesting I/O inside CPU resampling's OpenCV pool.
+    const int workers=std::min(count,readers_.maxThreadCount());
+    auto done=std::make_shared<QSemaphore>();
+    std::atomic_int next{0};
+    std::vector<std::exception_ptr> errors(workers);
+    const auto read=[&](int worker) {
+        try {
+            for (int k=next++;k<count;k=next++) {
+                checkStop(stop_);
+                const auto [tileIndex,planeIndex]=missing[k];
+                images[k]=readPlane(tiles[tileIndex],planeIndex,width_,std::move(images[k]));
+            }
+        } catch (...) {
+            errors[worker]=std::current_exception();
+            next.store(count);
         }
-    }, std::min(4, count));
+    };
+    int started=0;
+    try {
+        for (int i=1;i<workers;++i) {
+            readers_.start([&,i,done] {read(i); done->release();});
+            ++started;
+        }
+    } catch (...) {
+        done->acquire(started);
+        throw;
+    }
+    read(0);
+    done->acquire(started);
+    for (auto error:errors) if (error) std::rethrow_exception(error);
     readStats_.nanoseconds += timer.nsecsElapsed();
     readStats_.slices += count;
-    readStats_.parallelReads += count;
+    if (workers>1) readStats_.parallelReads += count;
     for (int k = 0; k < count; ++k) cache(missing[k], std::move(images[k]), true);
 }
 
@@ -199,44 +245,81 @@ Fuser::Slab Fuser::sourceSlab(int tileIndex, const Placement &pose, const cv::Ve
     return slab;
 }
 
-void Fuser::accumulate(const QVector<DiskTile> &tiles, const QVector<Placement> &placements,
-                       const cv::Vec3d &origin, int rowStart, int planeIndex, cv::Mat &sum, cv::Mat &weights)
+void Fuser::prepare(const QVector<DiskTile> &tiles, const QVector<Placement> &placements,
+                    const cv::Vec3d &origin, int rowStart, int planeIndex, cv::Size size,
+                    size_t batchPlanes, const Consumer &consume)
 {
-    std::vector<Slab> batch;
-    size_t planesInBatch = 0;
-    const auto flush = [&] {
-        if (planesInBatch <= cacheLimit_) prefetch(tiles, batch);
-        for (const auto &slab : batch) {
+    Batch batch;
+    size_t count=0;
+    const auto flush=[&](bool last) {
+        if (count<=cacheLimit_) prefetch(tiles,batch);
+        for (auto &slab:batch) {
             checkStop(stop_);
-            const int index = slab.tileIndex;
-            const auto &tile = tiles[index];
-            const auto &pose = placements[index];
-            if (slab.volume) {
-                addVolume(tile, pose, slab, sum, weights);
-                continue;
-            }
-            auto plane = slice(tile, index, slab.first);
-            if (slab.last != slab.first) {
-                const auto next = slice(tile, index, slab.last);
-                const double fraction = slab.localZ - slab.first;
-                cv::Mat interpolated;
-                cv::addWeighted(plane, 1. - fraction, next, fraction, 0., interpolated);
-                plane = std::move(interpolated);
-            }
-            addPlane(pose, slab.center, slab.roi, slab.relativeZ, plane, sum, weights);
+            for (int k=slab.first;k<=slab.last;++k)
+                slab.planes.push_back(slice(tiles[slab.tileIndex],slab.tileIndex,k));
         }
+        consume(std::move(batch),last);
         batch.clear();
-        planesInBatch = 0;
+        count=0;
     };
-    for (int i = 0; i < tiles.size(); ++i) {
-        const auto slab = sourceSlab(i, placements[i], origin, rowStart, planeIndex, sum.size());
-        if (slab.last < slab.first) continue;
-        const size_t count = slab.last - slab.first + 1;
-        if (!batch.empty() && planesInBatch + count > cacheLimit_) flush();
-        batch.push_back(slab);
-        planesInBatch += count;
+    for (int i=0;i<tiles.size();++i) {
+        auto slab=sourceSlab(i,placements[i],origin,rowStart,planeIndex,size);
+        if (slab.last<slab.first) continue;
+        const size_t planes=slab.last-slab.first+1;
+        if (!batch.empty() && count+planes>batchPlanes) flush(false);
+        count+=planes;
+        batch.push_back(std::move(slab));
     }
-    flush();
+    flush(true); // Also emits empty blocks outside all tile cylinders.
+}
+
+void Fuser::blend(const QVector<Placement> &placements,const Batch &batch,
+                  cv::Mat &sum,cv::Mat &weights) const
+{
+    for (const auto &slab:batch) {
+        checkStop(stop_);
+        const auto &pose=placements[slab.tileIndex];
+        if (slab.volume) {
+            addVolume(pose,slab,sum,weights);
+        } else {
+            cv::Mat plane=*slab.planes.front();
+            if (slab.last!=slab.first) {
+                const double fraction=slab.localZ-slab.first;
+                cv::Mat interpolated;
+                cv::addWeighted(plane,1.-fraction,*slab.planes.back(),fraction,0.,interpolated);
+                plane=std::move(interpolated);
+            }
+            addPlane(pose,slab.center,slab.roi,slab.relativeZ,plane,sum,weights);
+        }
+    }
+}
+
+void Fuser::accumulate(const QVector<DiskTile> &tiles,const QVector<Placement> &placements,
+                       const cv::Vec3d &origin,int rowStart,int planeIndex,cv::Mat &sum,cv::Mat &weights)
+{
+    prepare(tiles,placements,origin,rowStart,planeIndex,sum.size(),cacheLimit_,
+            [&](Batch batch,bool){blend(placements,batch,sum,weights);});
+}
+
+qint64 Fuser::replay(const QVector<DiskTile> &tiles,const QVector<Placement> &placements,
+                    const cv::Vec3d &origin,int rowStart,int planeIndex,
+                    cv::Mat &sum,cv::Mat &weights) const
+{
+    qint64 reads=0;
+    for (int i=0;i<tiles.size();++i) {
+        checkStop(stop_);
+        auto slab=sourceSlab(i,placements[i],origin,rowStart,planeIndex,sum.size());
+        if (slab.last<slab.first) continue;
+        for (int k=slab.first;k<=slab.last;++k) {
+            checkStop(stop_);
+            slab.planes.push_back(std::make_shared<const cv::Mat>(readPlane(tiles[i],k,width_)));
+            ++reads;
+        }
+        Batch batch;
+        batch.push_back(std::move(slab));
+        blend(placements,batch,sum,weights);
+    }
+    return reads;
 }
 
 namespace
@@ -282,8 +365,8 @@ void Fuser::addPlane(const Placement &pose,cv::Vec3d center,const cv::Rect &roi,
     });
 }
 
-void Fuser::addVolume(const DiskTile &tile, const Placement &pose, const Slab &slab,
-                      cv::Mat &sum, cv::Mat &weights)
+void Fuser::addVolume(const Placement &pose, const Slab &slab,
+                      cv::Mat &sum, cv::Mat &weights) const
 {
     const auto &A=pose.inverse;
     const auto &center = slab.center;
@@ -293,8 +376,7 @@ void Fuser::addVolume(const DiskTile &tile, const Placement &pose, const Slab &s
     const bool correct = geometry_.active();
     // A small tilted slab touches only the source planes crossed by this
     // output row block. Previously read planes are reused by the LRU cache.
-    std::vector<cv::Mat> planes;
-    for (int k=first;k<=last;++k) planes.push_back(slice(tile,slab.tileIndex,k));
+    const auto &planes=slab.planes;
     const cv::Vec3d half(halfWidth_, halfWidth_, halfHeight_);
     const double extendedRadius = radius_ + 2.;
     const double correctedRadius = extendedRadius * (1. + geometry_.xyScaleChange(extendedRadius));
@@ -318,8 +400,8 @@ void Fuser::addVolume(const DiskTile &tile, const Placement &pose, const Slab &s
                 const int next = std::min(iz + 1, height_ - 1);
                 if (iz < first || next > last)
                     throw std::runtime_error("Mosaic resampling exceeded its source slab bounds.");
-                const auto &a=planes[iz-first];
-                const auto &b=planes[next-first];
+                const auto &a=*planes[iz-first];
+                const auto &b=*planes[next-first];
                 const float wz=axialWeight(d),fraction=float(d-iz);
                 const float old=m.sample(a.ptr<float>(iy)+ix,a.ptr<float>(iy+1)+ix);
                 const float upper=m.sample(b.ptr<float>(iy)+ix,b.ptr<float>(iy+1)+ix);

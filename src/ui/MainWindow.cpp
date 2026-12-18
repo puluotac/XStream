@@ -7440,6 +7440,8 @@ void MainWindow::finishQueuedReconstruction(bool ok, const QString& message, con
         activeQueueInitialCorShift_, activeQueueAutoCorShift_, activeQueueHasAutoCorShift_, finalCor);
 
     Q_UNUSED(resultPath);
+    if (ok && !cancelled && !shuttingDown_)
+        submitMosaicNeighbours(activeQueueProjectionDir_,activeQueueOutputDir_);
     reconQueuePaths_.removeAll(activeQueueJobPath_);
     activeQueueJobPath_.clear();
     activeQueueProjectionDir_.clear();
@@ -8127,6 +8129,9 @@ void MainWindow::shutdownWorkers()
         return;
     }
     shuttingDown_ = true;
+    if (mosaicPairStop_) mosaicPairStop_->store(true);
+    mosaicPairWorker_.clear();
+    mosaicPairWorker_.waitForDone();
     projectionStitchCancel_.store(true);
     if (projectionStitchThread_.joinable()) projectionStitchThread_.join();
     mosaicReconCancel_.store(true);

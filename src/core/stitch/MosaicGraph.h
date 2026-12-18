@@ -24,9 +24,9 @@ inline double percentile(std::vector<double> values, double fraction = .5)
     return values[j] + (values[std::min(j + 1, values.size() - 1)] - values[j]) * (pos - j);
 }
 
-inline cv::Mat readPlane(const DiskTile &tile, int k, int w)
+inline cv::Mat readPlane(const DiskTile &tile, int k, int w, cv::Mat buffer = {})
 {
-    const auto image = readImageFile(tile.files[k]);
+    const auto image = readTiffPlane(tile.files[k],std::move(buffer));
     if (image.type()!=CV_32FC1 || image.size()!=cv::Size(w,w) || !cv::checkRange(image))
         throw std::runtime_error(("Invalid float32 registration slice: " + tile.files[k]).toStdString());
     return image;
