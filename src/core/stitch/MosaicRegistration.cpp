@@ -47,7 +47,7 @@ struct Edge
     int i, j;
     QString axis;
     std::vector<Match> points;
-    QJsonArray sampled;
+    QJsonArray planes;
     int candidates = 0;
     QString rejected;
 };
@@ -149,8 +149,8 @@ void sampleEdge(Edge &edge, const DiskTile &a, const DiskTile &b, int w, const S
         lastA = ia; lastB = ib;
         const auto A = readPlane(a,ia,w);
         const auto B = readPlane(b,ib,w);
-        edge.sampled.append(QJsonArray{ia,ib});
-        const int sample = int(edge.sampled.size());
+        edge.planes.append(QJsonArray{ia,ib});
+        const int sample = int(edge.planes.size());
         for (int k = acrossZ ? -2 : -4; k <= (acrossZ ? 2 : 4); ++k)
         {
             checkStop(stop);
@@ -201,7 +201,7 @@ void filterEdge(Edge &edge, int width)
                 best = std::move(inliers);
             }
         }
-    const auto samples = int(edge.sampled.size());
+    const auto samples = int(edge.planes.size());
     std::array<bool,5> used{};
     for (const auto &p : best) used[p.sample] = true;
     if (best.size() < 6 || best.size()*2 < points.size() ||
@@ -382,13 +382,13 @@ Registration registerTiles(const QVector<DiskTile> &input, int width, double rad
     for (const auto &e : edges)
     {
         QJsonObject info{{"A",name(e.i)},{"B",name(e.j)},{"AXIS",e.axis},
-                         {"SLICE_PAIRS_ZERO_BASED",e.sampled},{"CANDIDATES",e.candidates},
+                         {"SLICE_PAIRS_ZERO_BASED",e.planes},{"CANDIDATES",e.candidates},
                          {"INLIERS",int(e.points.size())},{"ACCEPTED",e.rejected.isEmpty()}};
         if (e.rejected.isEmpty()) {
             ++used;
             std::vector<Registration::CheckPoint> check;
             for (const auto &p:e.points) {
-                const auto planes=e.sampled.at(p.sample-1).toArray();
+                const auto planes=e.planes.at(p.sample-1).toArray();
                 const double h=(tiles[e.i].files.size()-1)*.5;
                 check.push_back({original[e.i],original[e.j],p.sample,
                     Vec(p.a.x,p.a.y,planes.at(0).toInt()-h),Vec(p.b.x,p.b.y,planes.at(1).toInt()-h)});

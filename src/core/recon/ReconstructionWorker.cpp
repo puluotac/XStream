@@ -55,7 +55,7 @@ QString formatGiB(size_t bytes)
 
 void appendReconDebug(const QString& text)
 {
-    QFile file(QCoreApplication::applicationDirPath() + QStringLiteral("/ct_recon_debug.log"));
+    QFile file(qEnvironmentVariable("CT_UI_SMOKE",QCoreApplication::applicationDirPath()) + QStringLiteral("/ct_recon_debug.log"));
     if (file.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text))
     {
         QTextStream stream(&file);

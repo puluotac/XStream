@@ -313,6 +313,67 @@ bool AppConfig::tryLoadFromJsonFile(const QString& filePath, AppConfig* outConfi
     return true;
 }
 
+QJsonObject reconstructionJobSettings(const AppConfig& cfg)
+{
+    QJsonObject job;
+    job["RECON_METHOD"] = toString(cfg.io.reconMethod);
+
+    QJsonObject geometry;
+    geometry["COR_SHIFT"] = cfg.geometry.corShift;
+    geometry["COR_AUTO"] = cfg.geometry.corAuto;
+    job["GEOMETRY"] = geometry;
+
+    QJsonObject phase;
+    phase["ENABLE"] = cfg.phase.enable;
+    phase["ENERGY_KEV"] = cfg.phase.energyKev;
+    phase["DISTANCE_M"] = cfg.phase.distanceM;
+    phase["PIXEL_SIZE_UM"] = cfg.phase.pixelSizeUm;
+    phase["ALPHA_RATIO"] = cfg.phase.alphaRatio;
+    job["PHASE"] = phase;
+
+    job["STRIPE"] = cfg.stripe.toJsonObject();
+
+    QJsonObject preprocess;
+    preprocess["TAPER_WIDTH"] = cfg.preprocess.taperWidth;
+    preprocess["EDGE_EXTEND_PX"] = cfg.preprocess.edgeExtendPx;
+    preprocess["FILTER_TYPE"] = toString(cfg.preprocess.filterType);
+    preprocess["FLAT_GAP"] = cfg.preprocess.flatGap;
+    preprocess["FLAT_NUM"] = cfg.preprocess.flatNum;
+    if (!cfg.preprocess.flatGroups.isEmpty())
+    {
+        QJsonArray flatGroups;
+        for (const FlatGroupConfig& group : cfg.preprocess.flatGroups)
+        {
+            QJsonObject obj;
+            obj["LABEL"] = group.label;
+            obj["AFTER_PROJECTION_COUNT"] = group.afterProjectionCount;
+            obj["FIRST_FLAT_INDEX"] = group.firstFlatIndex;
+            obj["FLAT_COUNT"] = group.flatCount;
+            flatGroups.append(obj);
+        }
+        preprocess["FLAT_GROUPS"] = flatGroups;
+    }
+    job["PREPROCESS"] = preprocess;
+
+    QJsonObject compute;
+    compute["BATCH_SIZE"] = cfg.compute.batchSize;
+    compute["Z_CHUNK_SIZE"] = cfg.compute.zChunkSize;
+    compute["GPU_INDEX"] = cfg.compute.gpuIndex;
+    compute["Z_BLOCK_SPLIT"] = cfg.compute.zBlockSplit;
+    job["COMPUTE"] = compute;
+
+    QJsonObject io;
+    io["CORRECTION_MODE"] = toString(cfg.io.correctionMode);
+    io["DARK_PREFIX"] = cfg.io.darkPrefix;
+    io["FILE_PREFIX"] = cfg.io.filePrefix;
+    io["SAVE_DEPTH"] = toString(cfg.io.saveDepth);
+    io["SAVE_FMT"] = cfg.io.saveFormat;
+    io["TIFF_THREADS"] = cfg.io.tiffThreads;
+    job["IO"] = io;
+
+    return job;
+}
+
 QJsonObject AppConfig::toJsonObject() const
 {
     QJsonObject root;

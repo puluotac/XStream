@@ -21,6 +21,7 @@ struct Matching
     PairCache *cache = nullptr;
     int workers = 2;
     bool prepareOnly = false;
+    QString checkpointDir; // Empty for in-memory registration tests.
 };
 
 struct Correction

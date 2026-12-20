@@ -28,6 +28,13 @@ inline void updateReconstructionRecord(const QString &path, const QJsonObject &p
         record = doc.object();
         existing.close();
     }
+    // QTemporaryFile cannot clean up after a forced process exit. Only
+    // register a store created by an actively running automatic Mosaic job.
+    if (patch.contains("MOSAIC_TEMP_STORE") &&
+        (record.value("STATUS")!="running" || record.value("JOB_SOURCE")!="CT_ACQUISITION" ||
+         record.value("MOSAIC_EXPERIMENT_ID").toString().isEmpty() ||
+         record.value("MOSAIC_INPUT_SHA256").toString().isEmpty())) return;
+    if (patch.contains("STATUS")) record.remove("MOSAIC_TEMP_STORE");
     // A retry must not inherit a previous run's correction plan. Leave
     // records without ring removal unchanged, including Mosaic tile jobs.
     if (patch.contains("STARTED_AT") && patch.value("STATUS").toString() == "running")

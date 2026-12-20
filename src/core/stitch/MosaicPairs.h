@@ -7,9 +7,65 @@
 #include <map>
 #include <mutex>
 #include <QCryptographicHash>
+#include <QJsonArray>
+#include <type_traits>
 
 namespace ct::mosaic
 {
+// Persist the actual tie points, including their sampling heights. The global
+// solver needs all of them, not just a translation or an average NCC score.
+QJsonObject loadObservation(const QString &dir,const QByteArray &key);
+bool saveObservation(const QString &dir,const QByteArray &key,const QJsonObject &observation);
+
+template<class Edge> QJsonObject packObservation(const Edge &e)
+{
+    QJsonArray points;
+    for (const auto &p:e.points) {
+        if constexpr (std::is_same_v<decltype(p.a),cv::Point2d>)
+            points.append(QJsonArray{p.a.x,p.a.y,p.b.x,p.b.y,p.score,p.sample});
+        else
+            points.append(QJsonArray{p.a[0],p.a[1],p.a[2],p.b[0],p.b[1],p.b[2],p.score,p.sample});
+    }
+    return {{"AXIS",e.axis},{"PLANES",e.planes},{"CANDIDATES",e.candidates},{"TIES",points}};
+}
+
+template<class Edge> bool unpackObservation(const QJsonObject &o,Edge &edge,int height)
+{
+    if (o.isEmpty() || o["AXIS"]!=edge.axis) return false;
+    Edge restored=edge;
+    restored.candidates=o["CANDIDATES"].toInt(-1);
+    restored.planes=o["PLANES"].toArray();
+    const auto points=o["TIES"].toArray();
+    if (points.isEmpty() || points.size()>restored.candidates || restored.planes.isEmpty()) return false;
+    for (auto v:restored.planes) {
+        auto plane=v.toArray();
+        if (plane.size()!=2) return false;
+        for (auto k:plane) if (k.toInt(-1)<0 || k.toInt()>=height) return false;
+    }
+    using Tie=typename std::decay_t<decltype(restored.points)>::value_type;
+    for (auto v:points) {
+        auto a=v.toArray();
+        for (auto x:a) if (!x.isDouble() || !std::isfinite(x.toDouble())) return false;
+        Tie p{};
+        constexpr bool xy=std::is_same_v<decltype(p.a),cv::Point2d>;
+        if (a.size()!=(xy?6:8)) return false;
+        if constexpr (xy) {
+            p.a={a[0].toDouble(),a[1].toDouble()};
+            p.b={a[2].toDouble(),a[3].toDouble()};
+        } else {
+            p.a=cv::Vec3d(a[0].toDouble(),a[1].toDouble(),a[2].toDouble());
+            p.b=cv::Vec3d(a[3].toDouble(),a[4].toDouble(),a[5].toDouble());
+        }
+        p.sample=a.last().toInt(-1);
+        p.score=a.at(a.size()-2).toDouble();
+        const int index=p.sample-int(xy); // XY samples are 1-based, volume samples 0-based.
+        if (index<0 || index>=restored.planes.size() || p.score<0 || p.score>1.001) return false;
+        restored.points.push_back(p);
+    }
+    edge=std::move(restored);
+    return true;
+}
+
 // Only cache local observations, never a partial global fit. The two
 // endpoints have stable content identities, but the array indices change
 // as tiles arrive in snake order.
@@ -70,6 +126,7 @@ QJsonObject matchPairs(const QVector<DiskTile> &tiles,std::vector<Edge> &edges,
     QElapsedTimer timer;
     timer.start();
     int hits=0,done=0;
+    std::atomic_int restored{0},saveErrors{0};
     const int workers=std::clamp(opts.workers,1,std::max(1,std::min(4,int(edges.size()))));
     auto work=[&](Edge &e) {
         checkStop(stop);
@@ -80,10 +137,24 @@ QJsonObject matchPairs(const QVector<DiskTile> &tiles,std::vector<Edge> &edges,
             key=(volume?QByteArray("volume:"):QByteArray("xy:"))+QByteArray::number(radius,'g',17)
                 +":"+a.identity+":"+b.identity;
             if (opts.cache->get(key,e)) return true;
+            if (!opts.checkpointDir.isEmpty() &&
+                unpackObservation(loadObservation(opts.checkpointDir,key),e,int(a.files.size()))) {
+                opts.cache->put(key,e);
+                ++restored;
+                return true;
+            }
         }
         match(e,a,b);
         checkStop(stop);
-        if (cacheable && e.rejected.isEmpty()) opts.cache->put(key,e);
+        if (cacheable && e.rejected.isEmpty()) {
+            if (!opts.checkpointDir.isEmpty()) {
+                auto o=packObservation(e);
+                o["A"]=QJsonArray{a.ix,a.iy,a.iz};
+                o["B"]=QJsonArray{b.ix,b.iy,b.iz};
+                if (!saveObservation(opts.checkpointDir,key,o)) ++saveErrors;
+            }
+            opts.cache->put(key,e);
+        }
         return false;
     };
     if (workers==1) {
@@ -116,7 +187,8 @@ QJsonObject matchPairs(const QVector<DiskTile> &tiles,std::vector<Edge> &edges,
             throw;
         }
     }
-    return {{"CACHED_PAIRS",hits},{"MATCHED_NOW",done-hits},{"MATCH_WORKERS",workers},
+    return {{"CACHED_PAIRS",hits},{"RESTORED_PAIRS",restored.load()},{"PAIR_SAVE_ERRORS",saveErrors.load()},
+            {"MATCHED_NOW",done-hits},{"MATCH_WORKERS",workers},
             {"MATCH_SECONDS",timer.elapsed()/1000.}};
 }
 } // namespace ct::mosaic

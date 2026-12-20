@@ -19,6 +19,9 @@ namespace ct
 // Keep acquisition-side TIFF fan-out bounded so the camera readout and frame pool
 // retain enough scheduling capacity across Step, Fly, 2D, and replay paths.
 constexpr int kAcquisitionWriterThreadLimit = 16;
+// Burst buffer for Step/Fly, shared by the acquisition and replay code.
+// TimeSeries2D uses its own pool. The writer reserves space for in-flight frames.
+constexpr int kCtFramePoolCapacity = 128;
 
 enum class CtAcquisitionMode
 {
@@ -97,6 +100,7 @@ struct CtFrameSaveItem
     int height = 0;
     int cvType = 0;
     int strideBytes = 0;
+    qint64 captureTimeMs = 0, rawIndex = -1, deviceNumber = -1;
 };
 
 struct CtFlatGroup

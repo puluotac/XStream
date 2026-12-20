@@ -220,6 +220,9 @@ struct AppConfig
     bool saveToJsonFile(const QString& filePath) const;
 };
 
+// Persist only reconstruction choices. Acquisition geometry comes from the scan.
+QJsonObject reconstructionJobSettings(const AppConfig& cfg);
+
 QString toString(CorrectionMode mode);
 QString toString(PreprocessMethod method);
 QString toString(FilterType type);

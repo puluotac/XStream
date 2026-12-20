@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/acq/CtAcquisitionTypes.h"
+#include "core/acq/BeamQuality.h"
 
 #include <QMutex>
 #include <QObject>
@@ -25,6 +26,7 @@ public:
     ~CtTiffWriter() override;
 
     void configure(int threadCount, int maxQueuedFrames);
+    void startMonitored(const BeamScan &scan);
     int configuredThreadCount() const { return threadCount_; }
     bool tryEnqueue(const ct::CtFrameSaveItem& item, QString* errorMessage = nullptr);
 
@@ -35,11 +37,16 @@ public slots:
     void stop();
 
 signals:
+    void beamAlert(const QString &directory,const QString &message,bool stop);
+    void beamFinished(const QString &directory,const QJsonObject &report);
     void queueChanged(int queued, int saved);
     void logMessage(const QString& text);
     void finished(bool ok, const QString& message);
 
 private:
+    void finishMonitor();
+    std::unique_ptr<BeamMonitor> monitor_;
+    QString monitorDir_;
     void emitQueueChangedThrottled(bool force = false);
     void workerLoop(int workerIndex);
 

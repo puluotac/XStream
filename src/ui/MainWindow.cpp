@@ -94,13 +94,6 @@ constexpr int kCtTabStep = 0;
 constexpr int kCtTabTiming = 1;
 constexpr int kCtTabFly = 2;
 constexpr int kCtTabTimeSeries = 3;
-// The pool contains only frames waiting for/being written by the TIFF
-// pipeline; it is not a projection archive.  A capacity of 128 gives the
-// camera and writer enough burst headroom without reserving tens of GiB for a
-// full-frame (3200x3200x16-bit) acquisition.  The writer queue is derived
-// from this same bound, so a slow disk applies back-pressure instead of
-// turning every projection into a permanent RAM allocation.
-constexpr int kCtFramePoolCapacity = 128;
 // Temporary high-capacity profile for the 6500-frame full-frame 2D experiment.
 // At 3200x3200x16-bit this reserves about 133 GiB (binary).  It is deliberately
 // restricted to TimeSeries2D; Step/Fly and ordinary camera capture keep the
@@ -173,7 +166,8 @@ bool previewWindowProducesClippedImage(const cv::Mat& image, const PreviewWindow
 
 void writeStartupTrace(const QString& text)
 {
-    QFile file(QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("ct_startup_trace.log")));
+    QFile file(QDir(qEnvironmentVariable("CT_UI_SMOKE",QCoreApplication::applicationDirPath()))
+                   .filePath(QStringLiteral("ct_startup_trace.log")));
     if (file.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text))
     {
         QTextStream stream(&file);
@@ -575,17 +569,13 @@ QJsonObject pvcamSettingsToJson(const PvcamCaptureSettings& settings)
 
 bool writeJsonFileAtomic(const QString& path, const QJsonObject& object)
 {
-    QDir().mkpath(QFileInfo(path).absolutePath());
-    const QString tmpPath = path + QStringLiteral(".tmp");
-    QFile file(tmpPath);
-    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate))
-    {
-        return false;
-    }
-    file.write(QJsonDocument(object).toJson(QJsonDocument::Indented));
-    file.close();
-    QFile::remove(path);
-    return QFile::rename(tmpPath, path);
+    // Never unlink the previous scan or job between writing and publishing.
+    // On ENOSPC or a killed process, the last committed record must survive.
+    const std::lock_guard<std::mutex> recordLock(reconstructionRecordMutex());
+    if (!QDir().mkpath(QFileInfo(path).absolutePath())) return false;
+    QSaveFile file(path);
+    const auto data=QJsonDocument(object).toJson(QJsonDocument::Indented);
+    return file.open(QIODevice::WriteOnly) && file.write(data)==data.size() && file.commit();
 }
 
 bool readJsonFile(const QString& path, QJsonObject* object, QString* errorMessage = nullptr)
@@ -640,67 +630,6 @@ QString projectionDirFromJob(const QJsonObject& job)
         return QFileInfo(manifestPath).absolutePath();
     }
     return {};
-}
-
-QJsonObject appConfigToJobObject(const AppConfig& cfg)
-{
-    QJsonObject job;
-    job["RECON_METHOD"] = toString(cfg.io.reconMethod);
-
-    QJsonObject geometry;
-    geometry["COR_SHIFT"] = cfg.geometry.corShift;
-    geometry["COR_AUTO"] = cfg.geometry.corAuto;
-    job["GEOMETRY"] = geometry;
-
-    QJsonObject phase;
-    phase["ENABLE"] = cfg.phase.enable;
-    phase["ENERGY_KEV"] = cfg.phase.energyKev;
-    phase["DISTANCE_M"] = cfg.phase.distanceM;
-    phase["PIXEL_SIZE_UM"] = cfg.phase.pixelSizeUm;
-    phase["ALPHA_RATIO"] = cfg.phase.alphaRatio;
-    job["PHASE"] = phase;
-
-    job["STRIPE"] = cfg.stripe.toJsonObject();
-
-    QJsonObject preprocess;
-    preprocess["TAPER_WIDTH"] = cfg.preprocess.taperWidth;
-    preprocess["EDGE_EXTEND_PX"] = cfg.preprocess.edgeExtendPx;
-    preprocess["FILTER_TYPE"] = toString(cfg.preprocess.filterType);
-    preprocess["FLAT_GAP"] = cfg.preprocess.flatGap;
-    preprocess["FLAT_NUM"] = cfg.preprocess.flatNum;
-    if (!cfg.preprocess.flatGroups.isEmpty())
-    {
-        QJsonArray flatGroups;
-        for (const FlatGroupConfig& group : cfg.preprocess.flatGroups)
-        {
-            QJsonObject obj;
-            obj["LABEL"] = group.label;
-            obj["AFTER_PROJECTION_COUNT"] = group.afterProjectionCount;
-            obj["FIRST_FLAT_INDEX"] = group.firstFlatIndex;
-            obj["FLAT_COUNT"] = group.flatCount;
-            flatGroups.append(obj);
-        }
-        preprocess["FLAT_GROUPS"] = flatGroups;
-    }
-    job["PREPROCESS"] = preprocess;
-
-    QJsonObject compute;
-    compute["BATCH_SIZE"] = cfg.compute.batchSize;
-    compute["Z_CHUNK_SIZE"] = cfg.compute.zChunkSize;
-    compute["GPU_INDEX"] = cfg.compute.gpuIndex;
-    compute["Z_BLOCK_SPLIT"] = cfg.compute.zBlockSplit;
-    job["COMPUTE"] = compute;
-
-    QJsonObject io;
-    io["CORRECTION_MODE"] = toString(cfg.io.correctionMode);
-    io["DARK_PREFIX"] = cfg.io.darkPrefix;
-    io["FILE_PREFIX"] = cfg.io.filePrefix;
-    io["SAVE_DEPTH"] = toString(cfg.io.saveDepth);
-    io["SAVE_FMT"] = cfg.io.saveFormat;
-    io["TIFF_THREADS"] = cfg.io.tiffThreads;
-    job["IO"] = io;
-
-    return job;
 }
 
 QJsonArray flatGroupConfigsToJson(const QVector<FlatGroupConfig>& groups)
@@ -1287,6 +1216,16 @@ MainWindow::MainWindow(QWidget* parent)
     auto* ctButtonLayout = new QHBoxLayout();
     ctButtonLayout->setContentsMargins(0, 0, 0, 0);
     ctButtonLayout->addWidget(ctStartButton_);
+    mosaicPauseButton_=new QPushButton(QStringLiteral("拍完本套暂停"),ctGroup);
+    mosaicPauseButton_->setVisible(false);
+    mosaicPauseButton_->setCheckable(true);
+    ctButtonLayout->addWidget(mosaicPauseButton_);
+    connect(mosaicPauseButton_,&QPushButton::clicked,this,[this](bool on) {
+        if (!mosaicFormalMode_) return;
+        mosaicPauseRequested_=on;
+        mosaicPauseButton_->setText(on ? QStringLiteral("取消暂停") : QStringLiteral("拍完本套暂停"));
+        appendLog(on ? "Mosaic will pause after this CT." : "Mosaic pause cancelled.");
+    });
     ctButtonLayout->addWidget(ctStopButton_);
     auto* ctButtonWidget = new QWidget(ctGroup);
     ctButtonWidget->setLayout(ctButtonLayout);
@@ -1940,7 +1879,7 @@ MainWindow::MainWindow(QWidget* parent)
     appendLog(QStringLiteral("App executable: %1").arg(QCoreApplication::applicationFilePath()));
     appendLog(QStringLiteral("Build stamp: %1 %2")
         .arg(QString::fromLatin1(__DATE__), QString::fromLatin1(__TIME__)));
-    if (!qEnvironmentVariableIsSet("CT_UI_SMOKE")) inspectInterruptedCtSession();
+    if (!ctRecoveryStatePath().isEmpty()) inspectInterruptedCtSession();
     writeStartupTrace(QStringLiteral("MainWindow ctor complete"));
     QTimer::singleShot(0, this, &MainWindow::startNextQueuedReconstruction);
     QTimer::singleShot(5000, this, [this]() {
@@ -2214,15 +2153,27 @@ QString MainWindow::timingProfileCachePath() const
 
 QString MainWindow::ctRecoveryStatePath() const
 {
+    if (qEnvironmentVariableIsSet("CT_UI_SMOKE")) {
+        const auto root=qEnvironmentVariable("CT_UI_SMOKE");
+        if (root.isEmpty() || !qEnvironmentVariableIsSet("CT_MOSAIC_TEST_RECOVER")) return {};
+        return QDir(root).filePath("simulated_recovery_state.json");
+    }
     return QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("ct_recovery_state.json"));
 }
 
 void MainWindow::writeCtRecoveryState(const QString& state, const QString& detail)
 {
-    if (qEnvironmentVariableIsSet("CT_UI_SMOKE")) return;
+    if (ctRecoveryStatePath().isEmpty()) return;
     QJsonObject stateObject;
     stateObject[QStringLiteral("STATE")] = state;
     stateObject[QStringLiteral("DETAIL")] = detail;
+    // Keep a paused experiment address through the separate Kohzu STOPPED
+    // and RECOVERED callbacks. A new acquisition supersedes this address.
+    if (state=="COMPLETED" || (state=="RUNNING" && !mosaicFormalMode_))
+        interruptedMosaicManifest_.clear();
+    else if (mosaicFormalMode_ && !mosaicRoot_.isEmpty())
+        interruptedMosaicManifest_=QDir(mosaicRoot_).absoluteFilePath("mosaic_manifest.json");
+    if (!interruptedMosaicManifest_.isEmpty()) stateObject["MOSAIC_MANIFEST"]=interruptedMosaicManifest_;
     stateObject[QStringLiteral("UPDATED_AT")] = QDateTime::currentDateTime().toString(Qt::ISODateWithMs);
     if (!writeJsonFileAtomic(ctRecoveryStatePath(), stateObject))
     {
@@ -2243,6 +2194,14 @@ void MainWindow::inspectInterruptedCtSession()
         return;
     }
     const QString value = state.value(QStringLiteral("STATE")).toString();
+    const auto path=state.value("MOSAIC_MANIFEST").toString();
+    if ((value=="RUNNING" || value=="STOPPING" || value=="RECOVERED" || value=="STOPPED") &&
+        !path.isEmpty() && QFileInfo(path).isFile() && QFileInfo(path).fileName()=="mosaic_manifest.json") {
+        interruptedMosaicManifest_=path;
+        ctSavePathEdit_->setText(QFileInfo(path).absolutePath());
+        mosaicReconManifestEdit_->setText(path);
+        appendLog(QStringLiteral("上次 Mosaic 实验暂停或中断，已定位到 %1。请在 Mosaic 页面检查后继续。").arg(path));
+    }
     if (value == QStringLiteral("RUNNING") || value == QStringLiteral("STOPPING"))
     {
         ctRecoveryPending_ = true;
@@ -3166,7 +3125,8 @@ void MainWindow::appendLog(const QString& text)
         recentLogLines_.removeFirst();
     }
 
-    QFile file(QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("ct_workstation_run.log")));
+    QFile file(QDir(qEnvironmentVariable("CT_UI_SMOKE",QCoreApplication::applicationDirPath()))
+                   .filePath(QStringLiteral("ct_workstation_run.log")));
     if (file.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text))
     {
         QTextStream stream(&file);
@@ -3278,7 +3238,7 @@ void MainWindow::startCameraWorker()
         }
     });
     connect(cameraWorker_, &PvcamCameraWorker::frameReady, this, [this](const CameraFrame& frame) {
-        if (ctRunning_ && ctWaitingForFrame_)
+        if (ctRunning_ && !ctStopRequested_ && ctWaitingForFrame_)
         {
             enqueueCtFrame(frame);
             return;
@@ -3467,7 +3427,8 @@ void MainWindow::startCameraWorker()
                     .arg(ok ? QStringLiteral("ok") : QStringLiteral("failed"), message));
                 if (!ok)
                 {
-                    ctPendingFinishErrorMessage_ = QStringLiteral("Kinetix fly scan failed: %1").arg(message);
+                    if (ctPendingFinishErrorMessage_.isEmpty() && !ctStopRequested_)
+                        ctPendingFinishErrorMessage_ = QStringLiteral("Kinetix fly scan failed: %1").arg(message);
                     if (!ctStopRequested_ && kohzuController_)
                     {
                         QMetaObject::invokeMethod(kohzuController_, "stopAllAxes", Qt::QueuedConnection);
@@ -3486,6 +3447,7 @@ void MainWindow::startCameraWorker()
                     }
                     return;
                 }
+                if (ctStopRequested_) return;
                 ctFlyRestartingPreparedAfterScan_ = true;
                 ctPreparedStartedMs_ = QDateTime::currentMSecsSinceEpoch();
                 QMetaObject::invokeMethod(cameraWorker_, "beginPreparedCapture", Qt::QueuedConnection,
@@ -3681,13 +3643,30 @@ void MainWindow::startCameraWorker()
                 .arg(capacityGiB, 0, 'f', 1));
         }
     });
+    connect(ctWriter_, &CtTiffWriter::beamAlert, this, [this](const QString &dir,const QString &reason,bool stop) {
+        if (!ctRunning_ || !mosaicFormalMode_ || dir!=ctSettings_.savePath) return;
+        appendLog(QFileInfo(dir).fileName()+" "+reason);
+        if (stop && !ctStopRequested_ && !ctWriterFinishRequestedMs_) {
+            ctPendingFinishErrorMessage_=reason;
+            stopCtAcquisition();
+        }
+    },Qt::QueuedConnection);
+    connect(ctWriter_, &CtTiffWriter::beamFinished, this, [this](const QString &dir,const QJsonObject &report) {
+        if (!ctRunning_ || !mosaicFormalMode_ || dir!=ctSettings_.savePath) return;
+        mosaicBeamReport_=report;
+        // Zero received images can mean a camera timeout, stop or writer
+        // error. It supplies no evidence about the beam.
+        if (report["STATUS"]!="OK" && report["STATUS"]!="EMPTY" && ctPendingFinishErrorMessage_.isEmpty())
+            ctPendingFinishErrorMessage_=BeamQuality::describe(report);
+    },Qt::QueuedConnection);
     connect(ctWriter_, &CtTiffWriter::finished, this, [this](bool ok, const QString& message) {
         appendLog(message);
         if (ctRunning_)
         {
+            mosaicWriterPending_=false;
             const bool hasCaptureError = !ctPendingFinishErrorMessage_.isEmpty();
             finishCtAcquisition(ok && !ctStopRequested_ && !hasCaptureError,
-                ctStopRequested_
+                ctStopRequested_ && !hasCaptureError
                     ? QStringLiteral("CT acquisition stopped by user.")
                     : (hasCaptureError ? ctPendingFinishErrorMessage_ : message));
         }
@@ -4431,7 +4410,7 @@ void MainWindow::startCtAcquisition()
     {
         ctSettings_.reconConfig.geometry.corAuto = true;
         ctSettings_.reconConfig.io.saveDepth = SaveDepth::Bit32;
-        ctSettings_.reconConfig.io.correctionMode = CorrectionMode::Flat;
+        ctSettings_.reconConfig.io.correctionMode = ctSettings_.flatCount ? CorrectionMode::Flat : CorrectionMode::None;
         ctSettings_.reconConfig.preprocess.edgeExtendPx = 256;
         ctSettings_.reconConfig.preprocess.taperWidth = 0;
     }
@@ -4639,9 +4618,15 @@ void MainWindow::startCtAcquisition()
     // The first PVCAM frame can arrive as soon as continuous capture starts.
     // Start the writer before arming the camera so the direct router never
     // observes a writer that is not yet accepting frames.
-    QMetaObject::invokeMethod(ctWriter_, [writer = ctWriter_, threads = ctWriterThreads_, maxQueued]() {
+    mosaicBeamReport_={};
+    mosaicWriterPending_=mosaicFormalMode_;
+    const BeamScan beam{ctSettings_.savePath,ctSettings_.projectionCount,ctSettings_.reverseAngle,
+                        ctSettings_.logicalBeginningAngleDeg,mosaicFormalRecord_.value("LAST_GOOD_FLAT_P99").toDouble()};
+    QMetaObject::invokeMethod(ctWriter_, [writer = ctWriter_, threads = ctWriterThreads_, maxQueued,
+                                         monitored=mosaicFormalMode_,beam]() {
         writer->configure(threads, maxQueued);
-        writer->start();
+        if (monitored) writer->startMonitored(beam);
+        else writer->start();
     }, Qt::BlockingQueuedConnection);
 
     if (ctContinuousRouter_ && cameraWorker_)
@@ -4726,12 +4711,13 @@ void MainWindow::stopCtAcquisition()
 {
     if (mosaicRunning_ && !ctRunning_) { abortMosaic(QStringLiteral("Mosaic stopped by user.")); return; }
 
-    if (!ctRunning_)
+    if (!ctRunning_ || ctStopRequested_)
     {
         return;
     }
     ctStopRequested_ = true;
-    writeCtRecoveryState(QStringLiteral("STOPPING"), QStringLiteral("User requested CT stop; hardware shutdown in progress."));
+    writeCtRecoveryState(QStringLiteral("STOPPING"), ctPendingFinishErrorMessage_.isEmpty()
+        ? QStringLiteral("User requested CT stop; hardware shutdown in progress.") : ctPendingFinishErrorMessage_);
     ctRestoreLiveAfterFinish_ = false;
     ++liveRestoreGeneration_;
     appendLog(QStringLiteral("Stopping CT acquisition."));
@@ -4761,12 +4747,9 @@ void MainWindow::stopCtAcquisition()
         ctHardwareStopPending_ = true;
         QMetaObject::invokeMethod(kohzuController_, "stopAllAxes", Qt::QueuedConnection);
     }
-    if (ctWriter_)
+    if (ctWriter_ && ctWriterFinishRequestedMs_<=0)
     {
-        if (ctWriterFinishRequestedMs_ <= 0)
-        {
-            ctWriterFinishRequestedMs_ = QDateTime::currentMSecsSinceEpoch();
-        }
+        ctWriterFinishRequestedMs_ = QDateTime::currentMSecsSinceEpoch();
         QMetaObject::invokeMethod(ctWriter_, "finish", Qt::QueuedConnection);
     }
 }
@@ -5299,7 +5282,7 @@ void MainWindow::finishInternalCtReplay(bool ok, const QString& message)
 
 void MainWindow::startCtInitialMotorMove()
 {
-    if (!ctRunning_ || ctReplayRunning_)
+    if (!ctRunning_ || ctStopRequested_ || ctReplayRunning_)
     {
         return;
     }
@@ -5314,7 +5297,7 @@ void MainWindow::startCtInitialMotorMove()
 
 void MainWindow::startCtFlyInitialMove()
 {
-    if (!ctRunning_ || ctReplayRunning_)
+    if (!ctRunning_ || ctStopRequested_ || ctReplayRunning_)
     {
         return;
     }
@@ -5335,11 +5318,7 @@ void MainWindow::advanceCtFlyAcquisition()
     {
         return;
     }
-    if (ctStopRequested_)
-    {
-        finishCtAcquisition(false, QStringLiteral("CT fly acquisition stopped."));
-        return;
-    }
+    if (ctStopRequested_) return;
     if (ctSettings_.autoCor && ctProjectionIndex_ >= ctSettings_.projectionCount
         && !ctCorReferenceCaptured_)
     {
@@ -5425,7 +5404,7 @@ void MainWindow::advanceCtFlyAcquisition()
 
 void MainWindow::startCtFlyScanMove()
 {
-    if (!ctRunning_ || ctSettings_.mode != CtAcquisitionMode::FlyScan || ctFlyScanCapturing_)
+    if (!ctRunning_ || ctStopRequested_ || ctSettings_.mode != CtAcquisitionMode::FlyScan || ctFlyScanCapturing_)
     {
         return;
     }
@@ -5481,7 +5460,7 @@ void MainWindow::startCtFlyScanMove()
 
 void MainWindow::startCtFlyScanMotorSweep()
 {
-    if (!ctRunning_ || ctSettings_.mode != CtAcquisitionMode::FlyScan || !ctFlyScanCapturing_ || ctWaitingForMotor_)
+    if (!ctRunning_ || ctStopRequested_ || ctSettings_.mode != CtAcquisitionMode::FlyScan || !ctFlyScanCapturing_ || ctWaitingForMotor_)
     {
         return;
     }
@@ -5575,7 +5554,7 @@ void MainWindow::startCtTimeSeriesCapture()
 
 void MainWindow::startCtMotorSpeedTableSetup()
 {
-    if (!ctRunning_ || ctReplayRunning_)
+    if (!ctRunning_ || ctStopRequested_ || ctReplayRunning_)
     {
         return;
     }
@@ -5601,7 +5580,7 @@ void MainWindow::startCtMotorSpeedTableSetup()
 
 void MainWindow::sendNextCtMotorSpeedTableSetup()
 {
-    if (!ctRunning_ || ctReplayRunning_)
+    if (!ctRunning_ || ctStopRequested_ || ctReplayRunning_)
     {
         return;
     }
@@ -5797,7 +5776,7 @@ bool MainWindow::moveCtAxisRelative(const QString& axisName, double deltaValue, 
 
 void MainWindow::advanceCtAcquisition()
 {
-    if (!ctRunning_ || ctWaitingForFrame_ || ctWaitingForCaptureFinish_ || ctWaitingForMotor_)
+    if (!ctRunning_ || ctStopRequested_ || ctWaitingForFrame_ || ctWaitingForCaptureFinish_ || ctWaitingForMotor_)
     {
         return;
     }
@@ -5833,11 +5812,6 @@ void MainWindow::advanceCtAcquisition()
             nextAngle,
             QStringLiteral("r_move"),
             QStringLiteral("CT R to %1 deg").arg(nextAngle, 0, 'f', 4));
-        return;
-    }
-    if (ctStopRequested_)
-    {
-        finishCtAcquisition(false, QStringLiteral("CT acquisition stopped."));
         return;
     }
     if (ctSettings_.autoCor && ctProjectionIndex_ >= ctSettings_.projectionCount
@@ -5991,6 +5965,13 @@ void MainWindow::enqueueCtFrame(const CameraFrame& frame)
         ? QDir(ctSettings_.savePath).filePath(ctSettings_.reconConfig.io.filePattern180)
         : numberedPath(ctSettings_.savePath, savePrefix,
             ctSettings_.padding, fileIndex, ctSettings_.extension);
+    if (mosaicFormalMode_) {
+        item.captureTimeMs=frame.timestampMs>0 ? frame.timestampMs : QDateTime::currentMSecsSinceEpoch();
+        item.rawIndex=frame.frameIndex;
+        // PVCAM prepared exposures currently supply only a software index.
+        // Do not turn the default zero into an apparent device frame number.
+        if (frame.deviceFrameNumber>0) item.deviceNumber=frame.deviceFrameNumber;
+    }
     item.bufferLease = materializedFrame.bufferLease;
     item.width = materializedFrame.width;
     item.height = materializedFrame.height;
@@ -6267,6 +6248,15 @@ void MainWindow::finishCtAcquisition(bool ok, const QString& message)
     {
         return;
     }
+    if (!ok && mosaicFormalMode_ && mosaicWriterPending_) {
+        // A camera or axis error can arrive ahead of the monitor and writer.
+        // Publish the failed scan exactly once, after all accepted frames drain.
+        if (!ctStopRequested_) {
+            if (ctPendingFinishErrorMessage_.isEmpty()) ctPendingFinishErrorMessage_=message;
+            stopCtAcquisition();
+        }
+        return;
+    }
     ctCompletedMs_ = QDateTime::currentMSecsSinceEpoch();
     if (ctWriterFinishRequestedMs_ > 0)
     {
@@ -6441,7 +6431,7 @@ void MainWindow::writeCtManifest(bool completed, const QString& errorMessage)
     {
         failureCode = QStringLiteral("DeviceFrameLoss");
     }
-    else if (!completed && ctStopRequested_)
+    else if (!completed && ctStopRequested_ && ctPendingFinishErrorMessage_.isEmpty())
     {
         failureCode = QStringLiteral("UserStopped");
     }
@@ -6451,9 +6441,15 @@ void MainWindow::writeCtManifest(bool completed, const QString& errorMessage)
         failureCode = QStringLiteral("AcquisitionFailed");
     }
     root["FAILURE_CODE"] = failureCode;
+    if (mosaicFormalMode_ && !mosaicBeamReport_.isEmpty()) {
+        root["BEAM_QUALITY"]=mosaicBeamReport_;
+        const auto status=mosaicBeamReport_.value("STATUS").toString();
+        if (status!="OK" && status!="EMPTY") root["FAILURE_CODE"]="BeamQuality_"+status;
+    }
     root["CREATED_AT"] = QDateTime::currentDateTime().toString(Qt::ISODate);
     if (mosaicFormalMode_ && !mosaicFormalTiles_.isEmpty())
     {
+        root["MOSAIC_EXPERIMENT_ID"]=mosaicFormalRecord_.value("EXPERIMENT_ID");
         root["MOSAIC_FORMAL_TILE"] = mosaicFormalTiles_.last();
         root["MOSAIC_FORMAL_ROOT"] = mosaicRoot_;
     }
@@ -6732,6 +6728,29 @@ void MainWindow::writeCtManifest(bool completed, const QString& errorMessage)
     }
 }
 
+void MainWindow::freezeMosaicPlan(double sampleY,double period,int stride)
+{
+    auto &cfg=mosaicSnapshot_;
+    cfg.phase.pixelSizeUm=mosaicFormalRecord_.value("CONFIG").toObject().value("PIXEL_UM").toDouble();
+    cfg.io.correctionMode=mosaicFormalRecord_.value("FLAT_COUNT").toInt() ? CorrectionMode::Flat : CorrectionMode::None;
+    cfg.io.reconMethod=ReconMethod::OfflineFBP;
+    cfg.io.saveDepth=SaveDepth::Bit32;
+    cfg.io.saveFormat="tiff";
+    cfg.preprocess.edgeExtendPx=256;
+    cfg.preprocess.taperWidth=0;
+    cfg.preprocess.flatGap=mosaicFormalRecord_.value("FLAT_GAP").toInt();
+    cfg.preprocess.flatNum=mosaicFormalRecord_.value("FLAT_COUNT").toInt();
+    cfg.preprocess.flatGroups.clear();
+    cfg.stripe.enable=false;
+    cfg.geometry.corAuto=true;
+    cfg.geometry.corShift=0;
+    cfg.geometry.totalAngles=mosaicFormalRecord_.value("PROJECTION_COUNT").toInt();
+    cfg.geometry.volW=cfg.cameraUi.roiWidth;
+    cfg.geometry.volH=cfg.cameraUi.roiHeight;
+    cfg.geometry.angleOffsetDeg=float(mosaicFormalRecord_.value("BEGINNING_ANGLE_DEG").toDouble());
+    recovery::freeze(mosaicFormalRecord_,cfg,reconstructionJobSettings(cfg),sampleY,period,stride);
+}
+
 bool MainWindow::enqueueCtReconJob()
 {
     const QString outputDir = ctSettings_.reconConfig.io.saveDir;
@@ -6757,8 +6776,17 @@ bool MainWindow::enqueueCtReconJob()
     job["OUTPUT_DIR"] = outputDir;
     job["SCAN_MANIFEST"] = manifestPathForProjectionDir(ctSettings_.savePath);
     job["SOFTWARE_VERSION"] = QStringLiteral(CT_STREAM_VERSION);
-    const QJsonObject jobParams = appConfigToJobObject(ctSettings_.reconConfig);
+    const QJsonObject jobParams = reconstructionJobSettings(ctSettings_.reconConfig);
     job["SETTINGS"] = jobParams;
+    if (mosaicFormalMode_ && mosaicFormalRecord_.contains("PLAN_SHA256")) {
+        try {
+            job=recovery::jobRecord(mosaicRoot_,mosaicFormalRecord_,mosaicFormalTiles_.last(),
+                                    QStringLiteral(CT_STREAM_VERSION));
+        } catch (const std::exception &e) {
+            appendLog(QString::fromUtf8(e.what()));
+            return false;
+        }
+    }
     if (writeJsonFileAtomic(jobPath, job))
     {
         reconQueuePaths_.append(jobPath);
@@ -6835,7 +6863,7 @@ void MainWindow::enqueueCurrentReconJob()
     job["OUTPUT_DIR"] = outputDir;
     job["SCAN_MANIFEST"] = manifestPath;
     job["SOFTWARE_VERSION"] = QStringLiteral(CT_STREAM_VERSION);
-    job["SETTINGS"] = appConfigToJobObject(cfg);
+    job["SETTINGS"] = reconstructionJobSettings(cfg);
     const QString jobPath = QDir(outputDir).filePath(QStringLiteral("reconstruction.json"));
     if (!writeJsonFileAtomic(jobPath, job))
     {
@@ -7054,9 +7082,11 @@ void MainWindow::startNextQueuedReconstruction()
     if (reconQueuePaths_.isEmpty())
     {
         refreshReconQueue();
+        if (mosaicRecoveringJobs_) finishRecoveryQueue();
         return;
     }
-    if (qEnvironmentVariableIsSet("CT_UI_SMOKE") && qEnvironmentVariableIsSet("CT_MOSAIC_ACQUISITION_TEST")) {
+    if (qEnvironmentVariableIsSet("CT_UI_SMOKE") && qEnvironmentVariableIsSet("CT_MOSAIC_ACQUISITION_TEST")
+        && !qEnvironmentVariableIsSet("CT_MOSAIC_REPLAY_FIXTURE")) {
         const QString path=reconQueuePaths_.first();QJsonObject job;
         if(!readJsonFile(path,&job)){QCoreApplication::exit(31);return;}
         auto started=mosaicFormalRecord_.value("TEST_RECON_STARTED").toArray();
@@ -7076,7 +7106,13 @@ void MainWindow::startNextQueuedReconstruction()
     }
 
     const QString next = reconQueuePaths_.first();
-    if (!startQueuedReconstruction(next)) { reconQueuePaths_.removeAll(next); }
+    if (!startQueuedReconstruction(next)) {
+        reconQueuePaths_.removeAll(next);
+        if (recoveringMosaicJob(next)) {
+            mosaicAutoFusionManifest_.clear();
+            QTimer::singleShot(0,this,&MainWindow::startNextQueuedReconstruction);
+        }
+    }
 }
 
 bool MainWindow::startQueuedReconstruction(const QString& jobPath)
@@ -7103,6 +7139,20 @@ bool MainWindow::startQueuedReconstruction(const QString& jobPath)
     QString outputDir = job.value(QStringLiteral("OUTPUT_DIR")).toString();
     const QString jobSource = job.value(QStringLiteral("JOB_SOURCE")).toString();
     const bool ctAcquisitionJob = jobSource == QStringLiteral("CT_ACQUISITION");
+    std::unique_ptr<QLockFile> tileLock;
+    if (job.contains("MOSAIC_EXPERIMENT_ID")) {
+        auto tile=QFileInfo(jobPath).dir();
+        if (!tile.cdUp()) return false;
+        tileLock=std::make_unique<QLockFile>(tile.filePath(".mosaic-recon.lock"));
+        tileLock->setStaleLockTime(0);
+        QJsonObject current;
+        if (!ctAcquisitionJob || job["STATUS"]!="queued" ||
+            tile!=QDir(projectionDir) || QDir(tile.filePath("Recon"))!=QDir(outputDir) ||
+            !tileLock->tryLock(0) || !readJsonFile(jobPath,&current) || current!=job) {
+            appendLog("Mosaic reconstruction blocked. Tile is busy, changed or no longer queued: "+jobPath);
+            return false;
+        }
+    }
     if (projectionDir.isEmpty())
     {
         const QString resultPath = writeReconResultJson(jobPath, job, QStringLiteral("failed"), QStringLiteral("JobParse"),
@@ -7144,7 +7194,18 @@ bool MainWindow::startQueuedReconstruction(const QString& jobPath)
         return false;
     }
 
-    AppConfig cfg = configFromUi();
+    if (tileLock) {
+        try {
+            if (job["MOSAIC_EXPERIMENT_ID"]!=manifest["MOSAIC_EXPERIMENT_ID"] ||
+                job["MOSAIC_INPUT_SHA256"]!=recovery::inputIdentity(projectionDir,manifest,nullptr,false))
+                throw std::runtime_error("Mosaic scan changed after inspection.");
+        } catch (const std::exception &e) {
+            appendLog("Mosaic cannot start reconstruction: "+QString::fromUtf8(e.what()));
+            return false;
+        }
+    }
+
+    AppConfig cfg = job.contains("MOSAIC_EXPERIMENT_ID") ? AppConfig::defaults() : configFromUi();
     const QJsonObject settings = job.value(QStringLiteral("SETTINGS")).toObject();
     applyJobObjectToConfig(settings.isEmpty() ? job : settings, cfg);
     const QJsonObject io = manifest.value(QStringLiteral("IO")).toObject();
@@ -7330,7 +7391,11 @@ bool MainWindow::startQueuedReconstruction(const QString& jobPath)
     // SETTINGS remains the original request; resolved values have their own section.
     job["VERSION"] = 2;
     job["ACTUAL_PARAMETERS"] = cfg.toJsonObject();
-    writeJsonFileAtomic(jobPath, job);
+    if (!writeJsonFileAtomic(jobPath,job)) {
+        appendLog("Failed to record running reconstruction: "+jobPath);
+        return false;
+    }
+    activeMosaicJobLock_=std::move(tileLock);
     activeQueueJobPath_ = jobPath;
     activeQueueProjectionDir_ = projectionDir;
     activeQueueOutputDir_ = cfg.io.saveDir;
@@ -7442,6 +7507,8 @@ void MainWindow::finishQueuedReconstruction(bool ok, const QString& message, con
     Q_UNUSED(resultPath);
     if (ok && !cancelled && !shuttingDown_)
         submitMosaicNeighbours(activeQueueProjectionDir_,activeQueueOutputDir_);
+    if (recoveringMosaicJob(activeQueueJobPath_) && (!ok || cancelled)) mosaicAutoFusionManifest_.clear();
+    activeMosaicJobLock_.reset();
     reconQueuePaths_.removeAll(activeQueueJobPath_);
     activeQueueJobPath_.clear();
     activeQueueProjectionDir_.clear();
@@ -7740,7 +7807,7 @@ void MainWindow::startMotorWorker()
             sendNextCtMotorSpeedTableSetup();
             return;
         }
-        if (ctRunning_ && ok && label.startsWith(QStringLiteral("CT Fly R scan to")) && cameraWorker_)
+        if (ctRunning_ && !ctStopRequested_ && ok && label.startsWith(QStringLiteral("CT Fly R scan to")) && cameraWorker_)
         {
             QMetaObject::invokeMethod(cameraWorker_, "armContinuousFrameGate", Qt::DirectConnection);
             appendLog(QStringLiteral("CT fly device-frame gate armed after R sweep command acceptance."));
@@ -7827,7 +7894,7 @@ void MainWindow::updateMotorAxisActive(int axis, bool active)
     axisUi.goButton->setEnabled(motorConnected_ && !active && !mosaicRunning_ && !ctRecoveryPending_);
     axisUi.relativeMinusButton->setEnabled(motorConnected_ && !active && !motorSpeedMode_ && !mosaicRunning_ && !ctRecoveryPending_);
     axisUi.relativePlusButton->setEnabled(motorConnected_ && !active && !motorSpeedMode_ && !mosaicRunning_ && !ctRecoveryPending_);
-    if (ctRunning_ && ctWaitingForMotor_ && !active && (axis == ctSettings_.rAxis || axis == ctSettings_.yAxis))
+    if (ctRunning_ && !ctStopRequested_ && ctWaitingForMotor_ && !active && (axis == ctSettings_.rAxis || axis == ctSettings_.yAxis))
     {
         const QString action = ctPendingMotorAction_;
         ctPendingMotorAction_.clear();
@@ -8129,6 +8196,8 @@ void MainWindow::shutdownWorkers()
         return;
     }
     shuttingDown_ = true;
+    mosaicCheckCancel_.store(true);
+    if (mosaicCheckThread_.joinable()) mosaicCheckThread_.join();
     if (mosaicPairStop_) mosaicPairStop_->store(true);
     mosaicPairWorker_.clear();
     mosaicPairWorker_.waitForDone();

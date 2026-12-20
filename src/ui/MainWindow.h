@@ -23,6 +23,8 @@
 #include <atomic>
 #include "core/stitch/ProjectionPreview.h"
 #include "core/stitch/Mosaic.h"
+#include "core/stitch/MosaicRecovery.h"
+#include <QLockFile>
 
 #include <opencv2/core.hpp>
 
@@ -55,7 +57,9 @@ public:
     ~MainWindow() override;
     void runProjectionPreviewSmoke();
     void runMosaicAcquisitionSmoke();
+    void runResumeAcquisitionSmoke();
     void runMosaicStitchSmoke();
+    void runMosaicRecoverySmoke();
     void runLegacyInputValidation();
     void runManualOutputSmoke();
 
@@ -106,6 +110,18 @@ private:
     void updateMosaicPlan();
     void startMosaicAcquisition();
     void startMosaicFormalAcquisition();
+    void beginFormal(const recovery::Inspection *resume,const QSet<int> &requested);
+    void inspectMosaic(recovery::Check mode);
+    void handleInspection(const recovery::Inspection &plan,recovery::Check mode);
+    void applyRecoveryControls(const QJsonObject &m);
+    void freezeMosaicPlan(double sampleY,double period,int stride);
+    void resumeMosaicJobs(const recovery::Inspection &plan,const QSet<int> &exclude,bool fuse);
+    void finishRecoveryQueue();
+    bool recoveringMosaicJob(const QString &path) const;
+    void simulateMonitoredMosaicTile();
+    void nextMosaicOrdinal();
+    void pauseMosaicBetweenTiles();
+    void launchMosaicFusion(bool resume,bool newVersion=false);
     void startMosaicPreview();
     void advanceMosaicFormalPositioning();
     void finishMosaicFormalTile(bool ok, const QString& message);
@@ -213,6 +229,21 @@ private:
     QDoubleSpinBox* mosaicReconRadius_ = nullptr;
     QLabel* mosaicReconStatus_ = nullptr;
     QPushButton* mosaicReconStartButton_ = nullptr;
+    QPushButton* mosaicReconResumeButton_ = nullptr;
+    QPushButton* mosaicResumeButton_ = nullptr;
+    QPushButton* mosaicAuditButton_ = nullptr;
+    QPushButton* mosaicPauseButton_ = nullptr;
+    std::thread mosaicCheckThread_;
+    std::atomic_bool mosaicCheckCancel_{false};
+    bool mosaicChecking_=false;
+    bool mosaicPauseRequested_=false;
+    bool mosaicWriterPending_=false;
+    bool mosaicRecoveringJobs_=false;
+    QString mosaicAutoFusionManifest_;
+    QString mosaicRecoveryQueueRoot_;
+    bool mosaicNewFusion_=false;
+    std::unique_ptr<QLockFile> mosaicExperimentLock_;
+    std::unique_ptr<QLockFile> activeMosaicJobLock_;
     QPushButton* mosaicReconStopButton_ = nullptr;
     std::thread mosaicReconThread_;
     QThreadPool mosaicPairWorker_;
@@ -242,9 +273,11 @@ private:
     QSpinBox* mosaicFormalFlatGap_ = nullptr;
     QSpinBox* mosaicFormalFlyFlatCount_ = nullptr;
     QString mosaicRoot_;
+    QString interruptedMosaicManifest_;
     QString mosaicPendingAxis_;
     QString mosaicPendingLabel_;
     int mosaicPositionStage_ = 0;
+    QVector<QPair<QString,qint64>> mosaicResumeChecks_;
     int mosaicGeneration_ = 0;
     bool mosaicRunning_ = false;
     bool mosaicPreviewMode_ = false;
@@ -256,6 +289,7 @@ private:
     int mosaicFormalZIndex_ = 0;
     int mosaicFormalTotalTiles_ = 0;
     QJsonObject mosaicFormalRecord_;
+    QJsonObject mosaicBeamReport_;
     QVector<QJsonObject> mosaicFormalTiles_;
     bool mosaicPreviewCapturePending_ = false;
     int mosaicPreviewFlatStage_ = 0; // Y out, capture, waiting, Y back, ready

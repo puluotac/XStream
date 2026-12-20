@@ -4,6 +4,8 @@ This file is for future Codex sessions and maintainers. It records the engineeri
 
 ## Reconstruction and Mosaic - 2026-12-16
 
+See [Mosaic interruption recovery](mosaic_resume.md) for the frozen v2 acquisition plan, raw image checks, tile retries, pair checkpoints and v3 volume recovery. The recovery CTests launch isolated offscreen processes with synthetic motor replies and image streams. The compute test runs OfflineFBP on CUDA when available. Hardware motion always requires a user-confirmed acquisition action.
+
 Repository root on the beamline workstation:
 
 ```text

@@ -4,6 +4,9 @@
 #include "core/recon/GpuWorkPriority.h"
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
+#include <QDateTime>
+#include <QJsonArray>
 #include <QUuid>
 #include <QElapsedTimer>
 #include <QThread>
@@ -204,6 +207,17 @@ void fuseToDisk(const FusionJob &j,const std::atomic_bool &stop,const MosaicLog 
                 QJsonObject &report,const std::function<void(int)> &checkpoint)
 {
     const Plan p(j);
+    QVector<int> work=j.pending;
+    if (work.empty()) {
+        work.reserve(j.count);
+        for (int z=0;z<j.count;++z) work.append(z);
+    }
+    if (work.empty() || work.front()<0 || work.back()>=j.count ||
+        std::adjacent_find(work.cbegin(),work.cend(),std::greater_equal<int>())!=work.cend())
+        throw std::logic_error("Invalid Mosaic slice work list.");
+    const int reused=j.count-int(work.size());
+    QJsonArray stamps=report.value("SLICE_MTIME_MS").toArray();
+    while (stamps.size()<j.count) stamps.append(0);
     Fuser fuser(j.width,j.height,j.radius,j.feather,j.overlap,stop,j.geometry,p.cache,p.reads);
     Pipeline pipe(stop);
     log(QString("Mosaic fusion: %1 row(s) per block, %2 MiB slice cache, %3 output planes. "
@@ -223,7 +237,7 @@ void fuseToDisk(const FusionJob &j,const std::atomic_bool &stop,const MosaicLog 
     const auto reader=[&] {
         try {
             const size_t planeBytes=size_t(j.width)*j.width*sizeof(float);
-            for (int z=0;z<j.count;++z) {
+            for (const int z:std::as_const(work)) {
                 if (z%16==0 && trimmed>256*MiB) {
                     const size_t free=availableMiB()*MiB;
                     if (free<3*trimmed) {
@@ -325,7 +339,7 @@ void fuseToDisk(const FusionJob &j,const std::atomic_bool &stop,const MosaicLog 
                     timer.restart();
                     pipe.put(pipe.outputs,Output{src.z,src.y,std::move(sum)},p.writes,pipe.writePeak,yieldGpu);
                     backpressure+=timer.nsecsElapsed();
-                    if (src.z+1==j.count && src.y+src.rows==j.outHeight) break;
+                    if (src.z==work.constLast() && src.y+src.rows==j.outHeight) break;
                 }
             }
             if (gpu) gpuStats=gpu->stats();
@@ -338,15 +352,19 @@ void fuseToDisk(const FusionJob &j,const std::atomic_bool &stop,const MosaicLog 
         QThreadPool tiffPool;
         tiffPool.setMaxThreadCount(p.writers);
         std::deque<std::future<std::unique_ptr<PendingFile>>> pending;
-        const auto complete=[&](int z) {
-            report["WRITTEN_SLICES"]=z+1;
-            if (z%32==0 || z==j.count-1) {
-                checkpoint(z+1);
+        int published=0;
+        const auto complete=[&](const QString &path) {
+            const int z=work.at(published++);
+            stamps[z]=QFileInfo(path).lastModified().toMSecsSinceEpoch();
+            const int total=reused+published;
+            report["WRITTEN_SLICES"]=total;
+            if (published%32==1 || total==j.count) {
+                report["SLICE_MTIME_MS"]=stamps;
+                checkpoint(total);
                 log(QString("Mosaic saved %1/%2 slices (%3 x %4), elapsed=%5 s.")
-                    .arg(z+1).arg(j.count).arg(j.outWidth).arg(j.outHeight).arg(wall.elapsed()/1000.,0,'f',1));
+                    .arg(total).arg(j.count).arg(j.outWidth).arg(j.outHeight).arg(wall.elapsed()/1000.,0,'f',1));
             }
         };
-        int published=0;
         const auto commitOne=[&] {
             auto ready=pending.front().get();
             pending.pop_front();
@@ -355,9 +373,9 @@ void fuseToDisk(const FusionJob &j,const std::atomic_bool &stop,const MosaicLog 
             timer.start();
             ready->publish();
             write+=ready->nanos+timer.nsecsElapsed();
-            complete(published++);
+            complete(ready->finalPath);
         };
-        for (int z=0;z<j.count;++z) {
+        for (const int z:std::as_const(work)) {
             pipe.check();
             const auto path=QDir(j.output).filePath(QString("Slice_%1.tif").arg(z+1,7,10,QLatin1Char('0')));
             const auto consume=[&](int row) {
@@ -383,12 +401,13 @@ void fuseToDisk(const FusionJob &j,const std::atomic_bool &stop,const MosaicLog 
             if (!writeFloatTiff(path,j.outWidth,j.outHeight,consume,&error))
                 throw std::runtime_error(QString("Could not save Mosaic slice %1 (%2).").arg(path,error).toStdString());
             write+=timer.nsecsElapsed()-(writeWait-waited);
-            complete(z);
+            complete(path);
         }
         while (!pending.empty()) commitOne();
     } catch (...) { pipe.fail(std::current_exception()); }
     if (computeThread.joinable()) computeThread.join();
     if (readThread.joinable()) readThread.join();
+    report["SLICE_MTIME_MS"]=stamps;
     report["FUSION_SECONDS"]=wall.elapsed()/1000.;
     const auto stats=fuser.readStats();
     report["FUSION_TIMING"]=QJsonObject{

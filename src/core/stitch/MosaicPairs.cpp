@@ -1,9 +1,49 @@
 #include "core/stitch/MosaicPairs.h"
 #include <opencv2/imgproc.hpp>
 #include <set>
+#include <QDir>
+#include <QFile>
+#include <QSaveFile>
+#include <QJsonDocument>
 
 namespace ct::mosaic
 {
+static QByteArray digest(const QByteArray &value)
+{
+    return QCryptographicHash::hash(value,QCryptographicHash::Sha256).toHex();
+}
+
+// Separate atomic records let concurrent matches publish independently.
+// Bump the schema key whenever sampling or filtering semantics change.
+static QString observationFile(const QString &dir,const QByteArray &key)
+{
+    return QDir(dir).filePath(QString::fromLatin1(digest("ncc-ties-v1:"+key))+".json");
+}
+
+QJsonObject loadObservation(const QString &dir,const QByteArray &key)
+{
+    QFile f(observationFile(dir,key));
+    if (!f.open(QIODevice::ReadOnly) || f.size()>16*1024*1024) return {};
+    auto o=QJsonDocument::fromJson(f.readAll()).object();
+    const auto checksum=o.take("SHA256").toString().toLatin1();
+    if (o["VERSION"]!=1 || o["PAIR"]!=QString::fromLatin1(key) ||
+        digest(QJsonDocument(o).toJson(QJsonDocument::Compact))!=checksum) return {};
+    return o;
+}
+
+bool saveObservation(const QString &dir,const QByteArray &key,const QJsonObject &observation)
+{
+    if (!QDir().mkpath(dir)) return false;
+    auto o=observation;
+    o["VERSION"]=1;
+    o["PAIR"]=QString::fromLatin1(key);
+    const auto checksum=digest(QJsonDocument(o).toJson(QJsonDocument::Compact));
+    o["SHA256"]=QString::fromLatin1(checksum);
+    const auto data=QJsonDocument(o).toJson(QJsonDocument::Compact);
+    QSaveFile f(observationFile(dir,key));
+    return f.open(QIODevice::WriteOnly) && f.write(data)==data.size() && f.commit();
+}
+
 namespace
 {
 bool checkPoint(const QVector<DiskTile> &tiles,const Registration::CheckPoint &pt,

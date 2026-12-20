@@ -237,8 +237,9 @@ bool writeUncompressedGray32FloatTiff(const QString& filePath, const cv::Mat& im
 // Both our single strip writer (IFD first) and older OpenCV/Libtiff output
 // (IFD after the pixels, one or more strips) can have a contiguous payload.
 // Never infer contiguity from the first and last strip alone.
-bool visitNativeFloatTiff(const QString& filePath,
-                          const std::function<bool(QFile&, cv::Size, qint64, qint64)>& reader)
+bool visitNativeTiff(const QString& filePath,
+                     const std::function<bool(QFile&, cv::Size, qint64, qint64)>& reader,
+                     int cvType=CV_32FC1)
 {
     QFile file(filePath);
     if (!file.open(QIODevice::ReadOnly) || file.size() < 16 ||
@@ -302,10 +303,13 @@ bool visitNativeFloatTiff(const QString& filePath,
         }
     }
     if (width == 0 || height == 0 || width > INT_MAX || height > INT_MAX) return false;
-    const quint64 expected = quint64(width) * height * sizeof(float);
+    if (cvType!=CV_32FC1 && cvType!=CV_16UC1) return false;
+    const quint64 bytes=cvType==CV_32FC1 ? sizeof(float) : sizeof(quint16);
+    const quint64 expected = quint64(width) * height * bytes;
     if (orientation != kTiffOrientationTopLeft || photometric != kTiffPhotometricBlackIsZero ||
-        bits != 32 || compression != kTiffCompressionNone || samples != 1 ||
-        sampleFormat != kTiffSampleFormatIeeeFloat || !offsets || !counts || !rowsPerStrip ||
+        bits != 8*bytes || compression != kTiffCompressionNone || samples != 1 ||
+        sampleFormat != (cvType==CV_32FC1 ? kTiffSampleFormatIeeeFloat : kTiffSampleFormatUnsignedInteger) ||
+        !offsets || !counts || !rowsPerStrip ||
         expected>quint64(file.size()))
         return false;
     const quint64 strips=1+(height-1)/rowsPerStrip;
@@ -322,7 +326,7 @@ bool visitNativeFloatTiff(const QString& filePath,
             base=location-offset;
             if (base+strips*stride>headerSize) return false;
         }
-        const auto stripSize=quint64(width)*sizeof(float)*rowsPerStrip;
+        const auto stripSize=quint64(width)*bytes*rowsPerStrip;
         for (quint64 i=0;i<strips;++i) {
             const auto v=stride==2 ? u16(base+i*stride) : u32(base+i*stride);
             if (v!=(positions ? start+i*stripSize : std::min(stripSize,expected-i*stripSize)))
@@ -335,6 +339,11 @@ bool visitNativeFloatTiff(const QString& filePath,
 }
 
 } // namespace
+
+bool validNativeTiff(const QString &path,cv::Size size,int type)
+{
+    return visitNativeTiff(path,[&](QFile &,cv::Size actual,qint64,qint64) {return size==actual;},type);
+}
 
 bool writeFloatTiff(const QString& filePath, int width, int height, const FloatTiffRows& rows,
                     QString* errorMessage)
@@ -392,10 +401,20 @@ bool writeFloatTiff(const QString& filePath, int width, int height, const FloatT
     return file.commit() || fail(file.errorString());
 }
 
+cv::Mat readRaw16Tiff(const QString &path,cv::Mat buffer)
+{
+    const bool ok=visitNativeTiff(path,[&](QFile &file,cv::Size size,qint64 offset,qint64 length) {
+        if (!buffer.isContinuous()) buffer.release();
+        buffer.create(size,CV_16UC1);
+        return file.seek(offset) && file.read(reinterpret_cast<char *>(buffer.data),length)==length;
+    },CV_16UC1);
+    return ok ? buffer : cv::Mat{};
+}
+
 cv::Mat readTiffPlane(const QString &filePath, cv::Mat buffer)
 {
     if (isTiffPath(filePath)) {
-        if (visitNativeFloatTiff(filePath,[&](QFile &file, cv::Size size, qint64 offset, qint64 length) {
+        if (visitNativeTiff(filePath,[&](QFile &file, cv::Size size, qint64 offset, qint64 length) {
             if (!buffer.isContinuous()) buffer.release();
             buffer.create(size,CV_32F);
             return file.seek(offset) && file.read(reinterpret_cast<char *>(buffer.data), length) == length;
@@ -435,7 +454,7 @@ std::vector<cv::Mat> readFloatImageRegions(const QString& path, cv::Size size,
             throw std::runtime_error("Invalid float TIFF region.");
     std::vector<cv::Mat> result;
     result.reserve(regions.size());
-    if (visitNativeFloatTiff(path,[&](QFile &file, cv::Size actual, qint64 offset, qint64 length) {
+    if (visitNativeTiff(path,[&](QFile &file, cv::Size actual, qint64 offset, qint64 length) {
         if (actual != size) return true;
         const auto *data = file.map(offset, length);
         if (!data) return false;

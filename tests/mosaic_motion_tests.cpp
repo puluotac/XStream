@@ -13,6 +13,7 @@ int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
     std::atomic_bool stop{false};
+    std::atomic_bool badPosition{false};
     std::atomic_int errorCode{0}, retries{0}, aps{0}, strMode{0};
     std::atomic<qint64> position{0};
     std::promise<quint16> portPromise;
@@ -42,7 +43,9 @@ int main(int argc, char **argv)
                 QString cmd = QString::fromLatin1(buffer.left(end)).trimmed();
                 buffer.remove(0, end + 1);
                 QString token = cmd.section('/', 0, 0), response = "C " + token;
-                if (cmd.startsWith("RDP"))
+                if (cmd.startsWith("RDP") && badPosition)
+                    response="E "+token+" 803";
+                else if (cmd.startsWith("RDP"))
                     response += " " + QString::number(position.load());
                 else if (cmd.startsWith("STR"))
                     response += strMode == 2 ? " unknown" : QString(" %1 0 0 0 0 0").arg(strMode.load());
@@ -77,6 +80,10 @@ int main(int argc, char **argv)
         motor.addAxis(15);
         motor.setIdlePollingEnabled(false);
         bool connected = false, ok = false;
+        qint64 reported=-1;
+        QObject::connect(&motor,&ct::KohzuController::axisUpdated,[&](int axis,qint64 p,const QString &) {
+            if (axis==15) reported=p;
+        });
         QString wanted;
         QObject::connect(&motor, &ct::KohzuController::connectionChanged, [&](bool b) { connected = b; });
         QObject::connect(&motor, &ct::KohzuController::commandFinished,
@@ -120,6 +127,18 @@ int main(int argc, char **argv)
         insist(ok, "Stop failed");
         move(102, 3456);
         insist(ok && aps == 3, "Motion did not recover after Stop");
+        wanted="Kohzu recovery";
+        position=2718; // Controller stopped partway to 3456.
+        ok=false;
+        motor.recoverAfterInterruptedSession();
+        insist(ok && reported==2718 && aps==3,"Recovery used the last commanded target or moved");
+        badPosition=true;
+        motor.recoverAfterInterruptedSession();
+        insist(!ok && aps==3,"Recovery allowed motion without an RDP response");
+        badPosition=false;
+        position=123;
+        motor.recoverAfterInterruptedSession();
+        insist(ok && reported==123 && aps==3,"Fresh position did not unlock recovery");
         motor.shutdown();
         std::cout << "PASS: actual RDP, idle/unknown STR, 605/803, WTB failure blocks APS, controlled Stop recovery\n";
     }

@@ -37,7 +37,7 @@ namespace
 
 void writePvcamTrace(const QString& text)
 {
-    QFile file(QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("ct_startup_trace.log")));
+    QFile file(QDir(qEnvironmentVariable("CT_UI_SMOKE",QCoreApplication::applicationDirPath())).filePath(QStringLiteral("ct_startup_trace.log")));
     if (file.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text))
     {
         QTextStream stream(&file);

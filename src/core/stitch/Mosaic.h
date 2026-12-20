@@ -6,6 +6,7 @@
 #include <atomic>
 #include <array>
 #include <functional>
+#include <stdexcept>
 #include <opencv2/core.hpp>
 
 namespace ct
@@ -88,6 +89,12 @@ MosaicCoveragePlan mosaicCoveragePlan(const MosaicConfig &c, int width, int heig
 double mosaicCellRadius(const std::array<cv::Point2d,4> &cyclicCenters);
 
 using MosaicLog = std::function<void(const QString &)>;
+
+// Only this conflict permits the GUI to offer a fresh numbered output.
+// Locks, unknown files, I/O errors and cancellation must propagate as-is.
+struct MosaicInputsChanged final : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
 
 namespace mosaic { class PairCache; }
 

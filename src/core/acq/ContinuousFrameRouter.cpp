@@ -103,6 +103,9 @@ bool ContinuousFrameRouter::submitContinuousFrame(const CameraFrame& frame, QStr
 
     CtFrameSaveItem item;
     item.filePath = filePath;
+    item.captureTimeMs = frame.timestampMs>0 ? frame.timestampMs : QDateTime::currentMSecsSinceEpoch();
+    item.rawIndex = frame.frameIndex;
+    item.deviceNumber = frame.deviceFrameNumber;
     item.bufferLease = frame.bufferLease;
     item.width = frame.width;
     item.height = frame.height;

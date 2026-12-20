@@ -54,7 +54,7 @@ constexpr double kPi = 3.14159265358979323846;
 
 void appendReconDebug(const QString& text)
 {
-    QFile file(QCoreApplication::applicationDirPath() + QStringLiteral("/ct_recon_debug.log"));
+    QFile file(qEnvironmentVariable("CT_UI_SMOKE",QCoreApplication::applicationDirPath()) + QStringLiteral("/ct_recon_debug.log"));
     if (file.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text))
     {
         QTextStream stream(&file);
@@ -111,11 +111,20 @@ public:
             throw std::runtime_error(("Failed to create temporary projection store: " + file_.errorString()).toStdString());
         }
         file_.setAutoRemove(true);
+        path_ = file_.fileName();
+        // Remember the exact file before reserving tens of GiB. A normal
+        // close removes it. Process loss leaves this entry on the running job.
+        const QDir output(directory);
+        if (output.dirName()=="Recon" && output.exists("reconstruction.json")) {
+            const QFileInfo store(path_);
+            updateReconstructionRecord(output.filePath("reconstruction.json"),
+                {{"MOSAIC_TEMP_STORE",QJsonObject{{"NAME",store.fileName()},
+                    {"BYTES",qint64(bytes)},{"CREATED_MS",store.birthTime().toMSecsSinceEpoch()}}}});
+        }
         if (!file_.resize(static_cast<qint64>(bytes)))
         {
             throw std::runtime_error(("Failed to size temporary projection store: " + file_.errorString()).toStdString());
         }
-        path_ = file_.fileName();
         log(QStringLiteral("Offline projection store: %1 GiB on disk, path=%2; RAM stack allocation disabled.")
             .arg(formatGiB(static_cast<size_t>(bytes)))
             .arg(QDir::toNativeSeparators(path_)));

@@ -280,6 +280,44 @@ void grid(const QString &root)
     const auto result=readJson(output+"/reconstruction.json");
     const auto report=result["REGISTRATION"].toObject();
     expect(report["CACHED_PAIRS"].toInt()==1,"Incorrect number of early matches");
+    // Simulate process loss: no in-memory state, a stale progress record, a
+    // missing interior slice and a truncated tail. Keep the intact first plane.
+    const auto first=output+"/Slice_0000001.tif",middle=output+"/Slice_0000002.tif",last=output+"/Slice_0000003.tif";
+    const auto firstTime=QFileInfo(first).lastModified();
+    const auto plane2=ct::readImageFile(middle),plane3=ct::readImageFile(last);
+    auto interrupted=result;
+    interrupted["COMPLETED"]=false;
+    interrupted["WRITTEN_SLICES"]=0;
+    writeJson(output+"/reconstruction.json",interrupted);
+    expect(QFile::remove(middle) && QFile::resize(last,81),"Cannot simulate damaged slices");
+    const auto abandoned=middle+".cfd8ef7c577b4b3ea140114d312a9aec.part.SxovRR";
+    expect(QFile::copy(last,abandoned) && QFile::copy(last,last+".gqWmed"),"Cannot stage crash residue");
+    QJsonObject resume{{"RESUME",true},{"RECONSTRUCTION_RADIUS_PX",128},
+                       {"OUTPUT_FIRST_SLICE",40},{"OUTPUT_SLICE_COUNT",3},{"TIFF_WRITERS",2}};
+    ct::stitchMosaic(path,output,"Recon",stop,log,resume);
+    auto recovered=readJson(output+"/reconstruction.json");
+    std::cout << "Recovery stats: " << recovered["RESUMED_SLICES"].toInt() << " "
+              << recovered["WRITTEN_SLICES"].toInt() << " " << recovered["REGISTRATION"].toObject()["RESTORED_PAIRS"].toInt()
+              << " " << (QFileInfo(first).lastModified()==firstTime) << " "
+              << cv::norm(ct::readImageFile(middle),plane2,cv::NORM_INF) << " "
+              << cv::norm(ct::readImageFile(last),plane3,cv::NORM_INF) << '\n';
+    expect(recovered["RESUMED_SLICES"].toInt()==1 && recovered["WRITTEN_SLICES"].toInt()==3 &&
+           recovered["REGISTRATION"].toObject()["RESTORED_PAIRS"].toInt()==33 &&
+           QFileInfo(first).lastModified()==firstTime && !QFileInfo::exists(abandoned) &&
+           cv::norm(ct::readImageFile(middle),plane2,cv::NORM_INF)==0 &&
+           cv::norm(ct::readImageFile(last),plane3,cv::NORM_INF)==0,
+           "Restart changed a valid slice, lost pair observations or shifted Z");
+    expect(QFile::remove(middle),"Cannot simulate an interior hole");
+    resume["TIFF_WRITERS"]=1;
+    ct::stitchMosaic(path,output,"Recon",stop,log,resume);
+    expect(readJson(output+"/reconstruction.json")["RESUMED_SLICES"].toInt()==2 &&
+           cv::norm(ct::readImageFile(middle),plane2,cv::NORM_INF)==0,"Interior repair failed");
+    auto changed=resume;
+    changed["OUTPUT_FIRST_SLICE"]=41;
+    bool refused=false;
+    try { ct::stitchMosaic(path,output,"Recon",stop,log,changed); }
+    catch(const std::runtime_error &) {refused=true;}
+    expect(refused && QFileInfo(first).lastModified()==firstTime,"Changed geometry reused old slices");
     const auto fromCache=root+"/FromCache";
     ct::stitchMosaic(path,fromCache,"Recon",stop,log,{{"RECONSTRUCTION_RADIUS_PX",128},
                      {"OUTPUT_FIRST_SLICE",40},{"OUTPUT_SLICE_COUNT",3},{"SLICE_CACHE_MIB",2},

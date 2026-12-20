@@ -86,6 +86,8 @@ add_library(ct_workstation_core STATIC
     src/app/ReconstructionController.h
     src/app/ReconstructionController.cpp
     src/core/acq/CtAcquisitionTypes.h
+    src/core/acq/BeamQuality.h
+    src/core/acq/BeamQuality.cpp
     src/core/acq/ContinuousTiming.h
     src/core/acq/ContinuousTiming.cpp
     src/core/acq/TimingProfileCache.h
@@ -102,6 +104,8 @@ add_library(ct_workstation_core STATIC
     src/core/acq/CtTiffWriter.h
     src/core/acq/CtTiffWriter.cpp
     src/core/stitch/Mosaic.h
+    src/core/stitch/MosaicRecovery.h
+    src/core/stitch/MosaicRecovery.cpp
     src/core/stitch/MosaicRegistration.h
     src/core/stitch/MosaicRegistration.cpp
     src/core/stitch/MosaicGeometryCorrection.h
@@ -205,6 +209,8 @@ qt_add_executable(ct_workstation_app
     src/ui/MainWindowProjectionPreview.cpp
     src/ui/MainWindowMosaicReconstruction.cpp
     src/ui/MainWindowMosaic.cpp
+    src/ui/MainWindowMosaicRecovery.cpp
+    src/ui/MainWindowMosaicRecoverySmoke.cpp
     src/ui/ZoomPanImageView.h
     src/ui/ZoomPanImageView.cpp
 )
@@ -253,6 +259,26 @@ if (WIN32)
 endif()
 
 enable_testing()
+
+add_executable(ct_beam_quality_tests tests/beam_quality_tests.cpp)
+target_link_libraries(ct_beam_quality_tests PRIVATE ct_workstation_core Qt6::Core)
+add_test(NAME ct_beam_quality_tests COMMAND ct_beam_quality_tests)
+set_tests_properties(ct_beam_quality_tests PROPERTIES TIMEOUT 60)
+add_executable(ct_mosaic_recovery_tests tests/mosaic_recovery_tests.cpp)
+target_link_libraries(ct_mosaic_recovery_tests PRIVATE ct_workstation_core Qt6::Core)
+add_test(NAME ct_mosaic_recovery_tests COMMAND ct_mosaic_recovery_tests)
+set_tests_properties(ct_mosaic_recovery_tests PROPERTIES TIMEOUT 90)
+foreach(scenario IN ITEMS step fly compute chain)
+    add_test(NAME ct_mosaic_resume_ui_${scenario}
+        COMMAND ${CMAKE_COMMAND}
+            "-DAPP=$<TARGET_FILE:ct_workstation_app>"
+            "-DFIXTURE=$<TARGET_FILE:ct_mosaic_recovery_tests>"
+            "-DPLUGIN_ROOT=${QT_BIN_DIR}/../plugins"
+            "-DSCENARIO=${scenario}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/mosaic_resume_ui.cmake")
+    set_tests_properties(ct_mosaic_resume_ui_${scenario} PROPERTIES
+        TIMEOUT 480 RUN_SERIAL TRUE SKIP_REGULAR_EXPRESSION "Skipping GUI recovery")
+endforeach()
 
 add_executable(ct_workstation_tests
     tests/core_tests.cpp

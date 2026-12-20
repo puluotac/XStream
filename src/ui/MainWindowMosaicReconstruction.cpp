@@ -48,12 +48,13 @@ QWidget* MainWindow::createMosaicReconstructionPage()
     auto* page = new QWidget;
     auto* form = new QFormLayout(page);
     form->setRowWrapPolicy(QFormLayout::WrapLongRows);
-    auto* note = new QLabel(QStringLiteral("Select mosaic_manifest.json after OfflineFBP finishes. Mosaic uses matched float32 slices to refine measured positions. Multi-height scans also use the shared Z overlap. Output is saved in MosaicRecon_Rxxxx beside the manifest."), page);
+    auto* note = new QLabel(QStringLiteral("选择实验的 mosaic_manifest.json。继续计算会检查投影和重建，按原参数补齐单套，再恢复配准与大切片。"), page);
     note->setWordWrap(true); form->addRow(note);
     auto* row = new QWidget(page); auto* layout = new QHBoxLayout(row); layout->setContentsMargins(0,0,0,0);
     mosaicReconManifestEdit_ = new QLineEdit(row); auto* browse = new QPushButton(QStringLiteral("Browse"), row);
     layout->addWidget(mosaicReconManifestEdit_, 1); layout->addWidget(browse); form->addRow(QStringLiteral("Mosaic manifest"), row);
     connect(browse, &QPushButton::clicked, this, [this] {
+        if (mosaicRecoveringJobs_ || mosaicReconBusy_ || mosaicChecking_) return;
         const QString p = QFileDialog::getOpenFileName(this, QStringLiteral("Select mosaic_manifest.json"), {}, QStringLiteral("JSON (*.json)"));
         if (!p.isEmpty()) mosaicReconManifestEdit_->setText(QDir::toNativeSeparators(p));
     });
@@ -65,6 +66,9 @@ QWidget* MainWindow::createMosaicReconstructionPage()
     auto* buttons = new QWidget(page); auto* bl = new QHBoxLayout(buttons); bl->setContentsMargins(0,0,0,0);
     mosaicReconStartButton_ = new QPushButton(QStringLiteral("Start Mosaic Recon"), buttons); mosaicReconStopButton_ = new QPushButton(QStringLiteral("Stop"), buttons); mosaicReconStopButton_->setEnabled(false);
     bl->addWidget(mosaicReconStartButton_); bl->addWidget(mosaicReconStopButton_); form->addRow(buttons);
+    mosaicReconResumeButton_=new QPushButton(QStringLiteral("检查并继续重建、配准和拼接"),page);
+    form->addRow(mosaicReconResumeButton_);
+    connect(mosaicReconResumeButton_,&QPushButton::clicked,this,[this]{inspectMosaic(recovery::Check::Compute);});
     connect(mosaicReconStartButton_, &QPushButton::clicked, this, &MainWindow::startMosaicReconstruction); connect(mosaicReconStopButton_, &QPushButton::clicked, this, &MainWindow::stopMosaicReconstruction);
     mosaicReconStatus_ = new QLabel(QStringLiteral("Select a completed Mosaic manifest."), page); mosaicReconStatus_->setWordWrap(true); form->addRow(mosaicReconStatus_);
     auto* scroll = new QScrollArea; scroll->setObjectName(QStringLiteral("mosaicReconstructionPage")); scroll->setWidgetResizable(true); scroll->setWidget(page); return scroll;
@@ -104,13 +108,23 @@ void MainWindow::submitMosaicNeighbours(const QString &projection,const QString 
 
 void MainWindow::startMosaicReconstruction()
 {
-    if (shuttingDown_ || mosaicReconBusy_) return;
+    launchMosaicFusion(false);
+}
+
+void MainWindow::launchMosaicFusion(bool resume,bool newVersion)
+{
+    if (shuttingDown_ || mosaicReconBusy_ || mosaicRecoveringJobs_ || mosaicChecking_) return;
     const QString manifest = QFileInfo(mosaicReconManifestEdit_->text().trimmed()).absoluteFilePath();
     if (!QFileInfo(manifest).isFile()) { mosaicReconStatus_->setText(QStringLiteral("Mosaic manifest does not exist.")); return; }
     const int radius = qMax(1, qRound(mosaicReconRadius_->value()));
-    const QString output = QDir(QFileInfo(manifest).absolutePath()).filePath(QStringLiteral("MosaicRecon_R%1").arg(radius));
-    if (QFileInfo::exists(output)) { mosaicReconStatus_->setText(QStringLiteral("Output already exists. Move it or choose another R: %1").arg(output)); return; }
-    QJsonObject processing{{"RECONSTRUCTION_RADIUS_PX", radius}, {"RECONSTRUCTION_FEATHER_PX", 0.0}};
+    const auto root=QFileInfo(manifest).absolutePath();
+    const QString output=recovery::outputFolder(root,radius,newVersion);
+    if (!resume && QFileInfo::exists(output)) {
+        mosaicReconStatus_->setText(QStringLiteral("已有输出，请点击下方的继续按钮。%1").arg(output));
+        return;
+    }
+    QJsonObject processing{{"RECONSTRUCTION_RADIUS_PX", radius}, {"RECONSTRUCTION_FEATHER_PX", 0.0},
+                           {"RESUME",resume}};
     if (ctRunning_ || mosaicRunning_ || controller_.isBusy() || !reconQueuePaths_.isEmpty()) {
         processing["FUSION_BACKEND"]="cpu";
         processing["SLICE_CACHE_MIB"]=2048;
@@ -127,26 +141,47 @@ void MainWindow::startMosaicReconstruction()
     if (mosaicReconThread_.joinable()) mosaicReconThread_.join(); mosaicReconCancel_.store(false); mosaicReconBusy_ = true; mosaicReconStartButton_->setEnabled(false); mosaicReconStopButton_->setEnabled(true); mosaicReconStatus_->setText(QStringLiteral("Mosaic reconstruction running...\nOutput: %1").arg(output));
     // A coverage preview can start independently while a formal volume is being saved.
     // Its generation counter must never discard this worker's completion callback.
-    mosaicReconThread_ = std::thread([this, manifest, output, processing] {
+    mosaicReconResumeButton_->setEnabled(false);
+    mosaicReconThread_ = std::thread([this, manifest, output, processing,radius,root,resume] {
         QString error;
+        auto actual=output;
+        const auto log=[this](const QString& line) {
+            QMetaObject::invokeMethod(this, [this, line] {
+                if (shuttingDown_) return;
+                mosaicReconStatus_->setText(line);
+                appendLog(QStringLiteral("Mosaic recon: ") + line);
+            }, Qt::QueuedConnection);
+        };
         try {
-            stitchMosaic(manifest, output, QStringLiteral("Recon"), mosaicReconCancel_, [this](const QString& line) {
-                QMetaObject::invokeMethod(this, [this, line] {
-                    if (shuttingDown_) return;
-                    mosaicReconStatus_->setText(line);
-                    appendLog(QStringLiteral("Mosaic recon: ") + line);
-                }, Qt::QueuedConnection);
-            }, processing,mosaicPairs_.get());
+            try {
+                stitchMosaic(manifest,actual,"Recon",mosaicReconCancel_,log,processing,mosaicPairs_.get());
+            } catch (const MosaicInputsChanged &) {
+                if (!resume || mosaicReconCancel_) throw;
+                actual=recovery::outputFolder(root,radius,true);
+                log("Mosaic inputs changed. Original output preserved. Starting new fusion in "+actual);
+                stitchMosaic(manifest,actual,"Recon",mosaicReconCancel_,log,processing,mosaicPairs_.get());
+            }
         }
         catch (const std::exception& e) { error = QString::fromUtf8(e.what()); }
-        QMetaObject::invokeMethod(this, [this, error, output] {
-            if (!shuttingDown_) finishMosaicReconstruction(error.isEmpty(), error, output);
+        QMetaObject::invokeMethod(this, [this, error, actual] {
+            if (!shuttingDown_) finishMosaicReconstruction(error.isEmpty(), error, actual);
         }, Qt::QueuedConnection);
     });
 }
 
 void MainWindow::stopMosaicReconstruction()
 {
+    if (mosaicRecoveringJobs_) {
+        mosaicAutoFusionManifest_.clear();
+        for (int i=int(reconQueuePaths_.size())-1;i>=0;--i) {
+            const auto &path=reconQueuePaths_.at(i);
+            if (path!=activeQueueJobPath_ && recoveringMosaicJob(path)) reconQueuePaths_.removeAt(i);
+        }
+        if (recoveringMosaicJob(activeQueueJobPath_)) stopReconstruction();
+        else finishRecoveryQueue();
+        refreshReconQueue();
+        return;
+    }
     if (!mosaicReconBusy_) return; mosaicReconCancel_.store(true); mosaicReconStopButton_->setEnabled(false); mosaicReconStatus_->setText(QStringLiteral("Stopping Mosaic..."));
 }
 
@@ -186,6 +221,8 @@ void MainWindow::runMosaicStitchSmoke()
 
 void MainWindow::finishMosaicReconstruction(bool ok, const QString& message, const QString& output)
 {
+    if (!mosaicRunning_) mosaicExperimentLock_.reset();
+    mosaicReconResumeButton_->setEnabled(true);
     if (mosaicReconThread_.joinable()) mosaicReconThread_.join(); mosaicReconBusy_ = false; mosaicReconStartButton_->setEnabled(true); mosaicReconStopButton_->setEnabled(false);
     if (ok) {
         const QString completed = QStringLiteral("Mosaic reconstruction completed: %1").arg(output);

@@ -16,6 +16,7 @@ struct FusionJob {
     GeometryCorrection geometry;
     QString output;
     QJsonObject options;
+    QVector<int> pending; // Local zero-based output indices. Empty means the entire interval.
 };
 
 // Save and progress callbacks run on the caller's thread, in Z order, after

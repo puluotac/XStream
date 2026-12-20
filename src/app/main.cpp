@@ -22,7 +22,8 @@ namespace
 
 void writeStartupTrace(const QString& text)
 {
-    QFile file(QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("ct_startup_trace.log")));
+    QFile file(QDir(qEnvironmentVariable("CT_UI_SMOKE",QCoreApplication::applicationDirPath()))
+                   .filePath(QStringLiteral("ct_startup_trace.log")));
     if (file.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text))
     {
         QTextStream stream(&file);
@@ -59,7 +60,8 @@ int main(int argc, char* argv[])
             }
             reconTabs->setCurrentWidget(reconPage);
             window->grab().save(qEnvironmentVariable("CT_UI_SMOKE") + "/mosaic_reconstruction_ui.png");
-            if (qEnvironmentVariableIsSet("CT_MOSAIC_ACQUISITION_TEST")) window->runMosaicAcquisitionSmoke();
+            if (qEnvironmentVariableIsSet("CT_MOSAIC_RECOVERY_TEST")) window->runMosaicRecoverySmoke();
+            else if (qEnvironmentVariableIsSet("CT_MOSAIC_ACQUISITION_TEST")) window->runMosaicAcquisitionSmoke();
             else if (qEnvironmentVariableIsSet("CT_MOSAIC_STITCH_TEST")) window->runMosaicStitchSmoke();
             else if (qEnvironmentVariableIsSet("CT_MANUAL_OUTPUT_TEST")) window->runManualOutputSmoke();
             else if (qEnvironmentVariableIsSet("CT_VALIDATE_RECON_INPUTS")) window->runLegacyInputValidation();

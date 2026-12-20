@@ -539,7 +539,7 @@ int main(int argc, char **argv)
                         valid=value.isDouble() && value.toDouble()>=0;
                     else if (key=="REGISTRATION_MODEL" || key=="REGISTRATION_FROM")
                         valid=value.isString() && !value.toString().trimmed().isEmpty();
-                    else if (key=="REGISTRATION_ONLY" || key=="PREPARE_PAIRS") valid=value.isBool();
+                    else if (key=="REGISTRATION_ONLY" || key=="PREPARE_PAIRS" || key=="RESUME") valid=value.isBool();
                     else if (key=="OUTPUT_FIRST_SLICE" || key=="OUTPUT_SLICE_COUNT" || key=="WAIT_FOR_RECON_SECONDS")
                         valid=value.isDouble() && value.toInt(-1)==value.toDouble() && value.toInt(-1)>=0;
                     insist(valid || ct::mosaic::validTuningOption(key,value),

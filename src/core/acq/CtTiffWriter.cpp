@@ -28,6 +28,26 @@ void CtTiffWriter::configure(int threadCount, int maxQueuedFrames)
     maxQueuedFrames_ = std::max(1, maxQueuedFrames);
 }
 
+void CtTiffWriter::startMonitored(const BeamScan &scan)
+{
+    start();
+    QMutexLocker lock(&mutex_);
+    monitorDir_=scan.directory;
+    monitor_=std::make_unique<BeamMonitor>(scan,[this](const QString &dir,const QString &reason,bool stop) {
+        emit beamAlert(dir,reason,stop);
+    });
+}
+
+void CtTiffWriter::finishMonitor()
+{
+    // Called on the writer thread after accepting_ is false. Drain the
+    // inspector before publishing completion or releasing the camera pool.
+    if (!monitor_) return;
+    const auto report=monitor_->finish();
+    monitor_.reset();
+    emit beamFinished(monitorDir_,report);
+}
+
 void CtTiffWriter::start()
 {
     stop();
@@ -67,6 +87,7 @@ void CtTiffWriter::enqueue(const CtFrameSaveItem& item)
         {
             return;
         }
+        if (monitor_) monitor_->submit(item);
         queue_.enqueue(item);
         notEmpty_.wakeOne();
     }
@@ -95,6 +116,7 @@ bool CtTiffWriter::tryEnqueue(const CtFrameSaveItem& item, QString* errorMessage
             }
             return false;
         }
+        if (monitor_) monitor_->submit(item);
         queue_.enqueue(item);
         notEmpty_.wakeOne();
     }
@@ -147,6 +169,7 @@ void CtTiffWriter::finish()
     }
     workers_.clear();
 
+    finishMonitor();
     bool ok = false;
     QString message;
     {
@@ -177,6 +200,7 @@ void CtTiffWriter::stop()
         }
     }
     workers_.clear();
+    finishMonitor();
 }
 
 void CtTiffWriter::workerLoop(int workerIndex)

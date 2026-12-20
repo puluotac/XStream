@@ -537,7 +537,20 @@ void KohzuController::recoverAfterInterruptedSession()
                 .arg(axis).arg(status));
             continue;
         }
-        emit axisUpdated(axis, lastKnownPosition_.value(axis, 0), QStringLiteral("Recovery idle"));
+        // A stopped APS may be far from its commanded target. STR alone
+        // says nothing about the actual pulse count after the stop.
+        qint64 position=0;
+        QString error;
+        if (!readAxis(axis,&position,&status,&error,1500,true) ||
+            parseAxisMotionState(status)!=AxisMotionState::Idle) {
+            allIdle=false;
+            lastKnownPosition_.remove(axis);
+            emit logMessage(QStringLiteral("Kohzu recovery failed: RDP/STR%1 not confirmed. %2 %3")
+                                .arg(axis).arg(error,status));
+            continue;
+        }
+        emit axisUpdated(axis,position,status);
+        emit axisActiveChanged(axis,false);
     }
     speedTableCache_.clear();
     emit commandFinished(QStringLiteral("Kohzu recovery"), allIdle,

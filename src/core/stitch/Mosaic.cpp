@@ -14,6 +14,9 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QSaveFile>
+#include <QLockFile>
+#include <QUuid>
+#include <QRegularExpression>
 #include <QSet>
 #include <QStorageInfo>
 #include <QThread>
@@ -563,7 +566,9 @@ void loadTiles(const QString &manifest,const QJsonObject &m,const QJsonArray &ti
         };
         QHash<QString, QString> filenames;
         QCryptographicHash key(QCryptographicHash::Sha256);
-        key.addData(d.directory.toUtf8());
+        // Relative identities survive moving the experiment to another SSD.
+        key.addData(m.value("EXPERIMENT_ID").toString().toUtf8());
+        key.addData((name+"/"+tileReconName).toUtf8());
         key.addData(QJsonDocument(result).toJson(QJsonDocument::Compact));
         key.addData(QJsonDocument(t).toJson(QJsonDocument::Compact));
         for (const auto &file:names) {
@@ -625,10 +630,12 @@ int prepareMosaicPairs(const QString &manifest,const QString &tileDirectory,doub
         if (value.toObject().value("DIRECTORY")==tileDirectory) center=value.toObject();
     if (!center.value("COMPLETED").toBool()) return 0;
     QJsonArray local;
+    const auto pending=m.value("PENDING_RETAKES").toArray();
+    if (pending.contains(center.value("INDEX"))) return 0;
     const QDir root=QFileInfo(manifest).dir();
     for (const auto &value:tiles) {
         const auto t=value.toObject();
-        if (!t.value("COMPLETED").toBool()) continue;
+        if (!t.value("COMPLETED").toBool() || pending.contains(t.value("INDEX"))) continue;
         qint64 distance=0;
         for (auto k:{"IX","IY","IZ"})
             distance+=std::abs(qint64(t.value(k).toInt())-center.value(k).toInt());
@@ -643,7 +650,7 @@ int prepareMosaicPairs(const QString &manifest,const QString &tileDirectory,doub
     QJsonObject settings;
     QVector<cv::Vec3d> positions;
     loadTiles(manifest,m,local,c,"Recon",stop,true,inputs,settings,positions);
-    const mosaic::Matching opts{&cache,1,true};
+    const mosaic::Matching opts{&cache,1,true,root.filePath("MosaicPairs")};
     const auto log=[](const QString &){};
     radius=std::min(radius,(w-1)*.5);
     // Z_COUNT is the final planned grid even if the second height has not
@@ -651,6 +658,8 @@ int prepareMosaicPairs(const QString &manifest,const QString &tileDirectory,doub
     const auto fit=m.value("Z_COUNT").toInt()>1
         ? mosaic::registerVolumes(inputs,w,radius,"auto",stop,log,opts)
         : mosaic::registerTiles(inputs,w,radius,stop,log,opts);
+    if (fit.report.value("PAIR_SAVE_ERRORS").toInt()>0)
+        throw std::runtime_error("Cannot save pair observations. Check free disk space and permissions.");
     return fit.report.value("MATCHED_NOW").toInt();
 }
 
@@ -664,7 +673,25 @@ void stitchMosaic(const QString &manifest, const QString &output, const QString 
     require(!tileReconName.isEmpty() && tileReconName != "." && tileReconName != ".." && !tileReconName.contains('/') &&
                 !tileReconName.contains('\\'),
             "Tile reconstruction must be a directory name.");
-    require(!QFileInfo::exists(output), "Choose a new mosaic output directory; existing output is never overwritten.");
+    const bool resume=processing.value("RESUME").toBool();
+    const QFileInfo target(output);
+    require(!target.isSymLink() && !target.isJunction() && (!target.exists() || (resume && target.isDir())),
+            "Choose a new mosaic output directory; existing output is never overwritten.");
+    QLockFile outputLock(target.absoluteFilePath()+".lock");
+    outputLock.setStaleLockTime(0);
+    require(outputLock.tryLock(0),"Mosaic output is locked or not writable: "+output);
+    const bool existing=QFileInfo::exists(output);
+    require(!existing || resume,"Mosaic output already exists.");
+    const QString reportPath=QDir(output).filePath("reconstruction.json");
+    require(!QFileInfo(reportPath).isSymLink(),"Linked Mosaic report is not a valid recovery target.");
+    const bool continuing=existing && !QDir(output).isEmpty(QDir::AllEntries|QDir::NoDotAndDotDot|QDir::Hidden);
+    const auto previous=continuing ? readJson(reportPath) : QJsonObject{};
+    if (continuing && previous["TYPE"]=="CT_STREAM_MOSAIC_RECON" &&
+        previous["VERSION"]==2 && previous["OUTPUT_KIND"]=="volume")
+        throw MosaicInputsChanged("An older volume has no restart information. Original preserved.");
+    require(!continuing || (previous["TYPE"]=="CT_STREAM_MOSAIC_RECON" &&
+            previous["VERSION"].toInt()==3 && previous["OUTPUT_KIND"]=="volume" &&
+            !processing.value("REGISTRATION_ONLY").toBool()),"Not a resumable Mosaic output. Original preserved.");
     auto config = m.value("CONFIG").toObject();
     require(config.value("PIXEL_UM").isDouble(), "Missing effective pixel size in Mosaic manifest.");
     for (const auto *key : {"RECONSTRUCTION_RADIUS_PX", "RECONSTRUCTION_FEATHER_PX"})
@@ -684,8 +711,11 @@ void stitchMosaic(const QString &manifest, const QString &output, const QString 
     QVector<DiskTile> inputs;
     QJsonObject referenceSettings;
     QVector<cv::Vec3d> positions;
-    loadTiles(manifest,m,tiles,c,tileReconName,stop,cache!=nullptr,inputs,referenceSettings,positions);
+    loadTiles(manifest,m,tiles,c,tileReconName,stop,true,inputs,referenceSettings,positions);
+    mosaic::PairCache diskPairs;
+    if (resume && !cache) cache=&diskPairs;
     mosaic::Matching matching{cache};
+    matching.checkpointDir=QFileInfo(manifest).dir().filePath("MosaicPairs");
     const int defaultMatchWorkers=std::clamp(QThread::idealThreadCount()/8,1,4);
     matching.workers=std::clamp(processing.value("MATCH_WORKERS").toInt(defaultMatchWorkers),1,4);
     const double maxRadius = (w - 1) / 2.0;
@@ -768,6 +798,8 @@ void stitchMosaic(const QString &manifest, const QString &output, const QString 
     }
     if (fit.report.value("CACHED_PAIRS").toInt())
         log(QString("Mosaic reused %1 neighbour pairs.").arg(fit.report.value("CACHED_PAIRS").toInt()));
+    if (fit.report.value("PAIR_SAVE_ERRORS").toInt())
+        log("Mosaic pair checkpoint write failed. The affected matches may need recomputing after restart.");
     checkStop(&stop);
     if (!fit.warning.isEmpty()) log("Mosaic registration warning: " + fit.warning);
     QVector<mosaic::Placement> placements;
@@ -817,25 +849,8 @@ void stitchMosaic(const QString &manifest, const QString &output, const QString 
     // wide grids with hundreds of millions of voxels per plane.
     require(double(outW)*outH*sizeof(float)<double(std::numeric_limits<quint32>::max())-1024.,
             "Each float32 slice must fit the classic TIFF size limit.");
-    const long double outputBytes=registrationOnly ? 0.L : static_cast<long double>(outW)*outH*outZ*sizeof(float);
-    const long double requiredBytes = outputBytes * 1.02L + 64.0L * 1024 * 1024;
-    const QString outputParent = QFileInfo(output).absolutePath();
-    const QStorageInfo storage(outputParent);
-    require(storage.isValid() && storage.isReady(), "Output storage is unavailable: " + outputParent);
-    const long double availableBytes = static_cast<long double>(storage.bytesAvailable());
-    constexpr long double gibibyte = 1024.0L * 1024 * 1024;
-    log(QString("Mosaic output estimate: %1 x %2 x %3 float32, %4 GiB required, %5 GiB available.")
-            .arg(outW).arg(outH).arg(outZ)
-            .arg(static_cast<double>(requiredBytes / gibibyte), 0, 'f', 2)
-            .arg(static_cast<double>(availableBytes / gibibyte), 0, 'f', 2));
-    require(availableBytes >= requiredBytes,
-            QString("Insufficient free space for Mosaic output: need %1 GiB, available %2 GiB.")
-                .arg(static_cast<double>(requiredBytes / gibibyte), 0, 'f', 2)
-                .arg(static_cast<double>(availableBytes / gibibyte), 0, 'f', 2));
-    require(QDir(outputParent).mkdir(QFileInfo(output).fileName()),
-            "Cannot create a new mosaic output directory: " + output);
     QJsonObject report{{"TYPE", "CT_STREAM_MOSAIC_RECON"},
-                       {"VERSION", 2},
+                       {"VERSION", 3},
                        {"SOURCE_SHA256", fingerprint},
                        {"COMPLETED", false},
                        {"TILE_RECON", tileReconName},
@@ -899,18 +914,93 @@ void stitchMosaic(const QString &manifest, const QString &output, const QString 
     }
     report["POSITIONS"] = pp;
     report["TILES"] = placed;
-    const QString reportPath = QDir(output).filePath("reconstruction.json");
-    writeJson(reportPath, report);
-    try
-    {
-        const double feather = c.reconstructionFeatherPx > 0
+    const double feather = c.reconstructionFeatherPx > 0
             ? std::clamp(c.reconstructionFeatherPx, 1.0, radius)
             : std::max(1.0, radius * c.overlap);
-        report["PROCESSING"] = QJsonObject{{"REQUESTED_RADIUS_PX", requested},
+    report["PROCESSING"] = QJsonObject{{"REQUESTED_RADIUS_PX", requested},
                                             {"RECONSTRUCTION_RADIUS_PX", radius},
                                             {"RECONSTRUCTION_FEATHER_PX", feather},
                                             {"INTERPOLATION", "trilinear"},
                                             {"RADIOMETRIC_CORRECTION", false}};
+    // Include the solved geometry, not timings, cache statistics or thread counts.
+    // A replacement tile, a different Z interval or a different fit cannot share slices.
+    QJsonArray inventory;
+    for (const auto &tile:inputs) inventory.append(QString::fromLatin1(tile.identity));
+    report["INPUTS_SHA256"]=jsonFingerprint({{"TILES",inventory}});
+    report["FUSION_MODEL"]="float32-v1/"+mode;
+    auto signature=report;
+    signature.remove("REGISTRATION");
+    signature.remove("REGISTRATION_WARNING");
+    report["FUSION_SHA256"]=jsonFingerprint(signature);
+    if (continuing && (previous["FUSION_SHA256"]!=report["FUSION_SHA256"] ||
+            previous["SOURCE_SHA256"]!=fingerprint || previous["TILES"]!=placed ||
+            previous["PROCESSING"]!=report["PROCESSING"]))
+        throw MosaicInputsChanged("Mosaic input, settings or registration changed. Use a new fusion output. Original preserved.");
+    QVector<int> pending;
+    QStringList quarantine;
+    QDir out(output);
+    if (continuing) {
+        const auto times=previous["SLICE_MTIME_MS"].toArray();
+        QJsonArray verified;
+        const QRegularExpression names(R"(^Slice_(\d{7,})\.tif$)");
+        // A killed QSaveFile can leave its private six-character suffix
+        // either on the final TIFF (one writer) or on the UUID staging file.
+        const QRegularExpression orphan(R"(^Slice_\d{7,}\.tif(?:\.[0-9a-f]{32}\.part(?:\.[A-Za-z0-9]{6})?|\.[A-Za-z0-9]{6})$)");
+        for (const auto &info:out.entryInfoList({"Slice_*.tif*"},QDir::Files|QDir::Hidden)) {
+            const auto match=names.match(info.fileName());
+            if (!info.isSymLink() && orphan.match(info.fileName()).hasMatch()) {
+                quarantine.append(info.fileName());
+                continue;
+            }
+            require(!info.isSymLink() && match.hasMatch() && match.captured(1).toInt()>=1 &&
+                    match.captured(1).toInt()<=outZ,"Unexpected output file: "+info.fileName());
+        }
+        for (int z=0;z<outZ;++z) {
+            checkStop(&stop);
+            const QFileInfo file(out,QString("Slice_%1.tif").arg(z+1,7,10,QLatin1Char('0')));
+            const auto stamp=file.lastModified().toMSecsSinceEpoch();
+            const auto expected=z<times.size() ? times.at(z).toInteger() : 0;
+            require(!file.isSymLink() && (!file.exists() || file.isFile()),"Invalid output path: "+file.filePath());
+            if (file.exists() && (!expected || expected==stamp) &&
+                validNativeTiff(file.filePath(),{outW,outH},CV_32FC1)) {
+                verified.append(stamp);
+                continue;
+            }
+            if (file.exists()) quarantine.append(file.fileName());
+            verified.append(file.exists() ? expected : 0);
+            pending.append(z);
+        }
+        report["SLICE_MTIME_MS"]=verified;
+        report["WRITTEN_SLICES"]=outZ-int(pending.size());
+        report["RESUMED_SLICES"]=outZ-int(pending.size());
+        log(QString("Mosaic verified %1/%2 slices. %3 missing or damaged.").arg(outZ-pending.size()).arg(outZ).arg(pending.size()));
+        if (pending.isEmpty() && quarantine.isEmpty() && previous["COMPLETED"].toBool() &&
+            previous["WRITTEN_SLICES"].toInt()==outZ) return;
+    }
+    const int writes=registrationOnly ? 0 : continuing ? int(pending.size()) : outZ;
+    const long double outputBytes=static_cast<long double>(outW)*outH*writes*sizeof(float);
+    const long double requiredBytes=outputBytes*1.02L+(writes ? 64.L*1024*1024 : 0.L);
+    const QString outputParent=target.absolutePath();
+    const QStorageInfo storage(outputParent);
+    require(storage.isValid() && storage.isReady(), "Output storage is unavailable: " + outputParent);
+    const long double availableBytes=storage.bytesAvailable();
+    constexpr long double gibibyte=1024.0L*1024*1024;
+    log(QString("Mosaic output estimate: %1 x %2 x %3 float32, %4 GiB required, %5 GiB available.")
+            .arg(outW).arg(outH).arg(writes)
+            .arg(static_cast<double>(requiredBytes / gibibyte), 0, 'f', 2)
+            .arg(static_cast<double>(availableBytes / gibibyte), 0, 'f', 2));
+    require(availableBytes>=requiredBytes,"Insufficient free space for Mosaic output. Free space and resume.");
+    require(existing || QDir(outputParent).mkdir(target.fileName()),"Cannot create Mosaic output: "+output);
+    checkStop(&stop);
+    writeJson(reportPath,report);
+    try
+    {
+        if (!quarantine.isEmpty()) {
+            const QString folder="Damaged_"+QUuid::createUuid().toString(QUuid::Id128);
+            require(out.mkdir(folder),"Cannot isolate damaged slices.");
+            for (const auto &name:quarantine)
+                require(out.rename(name,folder+"/"+name),"Cannot isolate damaged slice: "+name);
+        }
         if (hasGrid && (nx > 1 || ny > 1 || nz > 1)) {
             const auto coverage=checkGridCoverage(inputs, placements, nx, ny, nz, h, radius,
                                                    maxRadius, fit.geometry);
@@ -924,8 +1014,8 @@ void stitchMosaic(const QString &manifest, const QString &output, const QString 
             log("Mosaic registration report saved.");
             return;
         }
-        mosaic::fuseToDisk({inputs,placements,w,h,outW,outH,firstZ,outZ,lo,radius,feather,
-                            c.overlap,fit.geometry,output,processing},stop,log,report,
+        if (writes>0) mosaic::fuseToDisk({inputs,placements,w,h,outW,outH,firstZ,outZ,lo,radius,feather,
+                            c.overlap,fit.geometry,output,processing,pending},stop,log,report,
                            [&](int){writeJson(reportPath,report);});
         report["COMPLETED"] = true;
         writeJson(reportPath, report);
