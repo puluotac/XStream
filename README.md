@@ -1,6 +1,6 @@
 # BL13HB 离线移植分支
 
-**BL13HB 的 Codex 请先读 [协作入口](BL13HB/README.md) 和 [驱动任务 G01](BL13HB/from-BL16U2/G01.md)。** 本分支只做离线验证。下方为 BL16U2 原项目说明，现场配置不适用于 BL13HB。
+**BL13HB 离线部署已通过。** 见 [目标机验收结果](BL13HB/from-BL13HB/G02-04.md) 和 [协作入口](BL13HB/README.md)。相机和电机尚未适配。下方为 BL16U2 原项目说明，现场配置不适用于 BL13HB。
 
 # CT Stream Workstation
 
