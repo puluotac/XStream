@@ -1,0 +1,95 @@
+[
+  {
+    "name": "cuda_nvcc.zip",
+    "url": "https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvcc/windows-x86_64/cuda_nvcc-windows-x86_64-13.2.78-archive.zip",
+    "sha256": "da33f46a1a907a12abd0c192bbe907057b1e2269fdccfc778101fb02161e1c59",
+    "bytes": 31257705
+  },
+  {
+    "name": "cuda_cudart.zip",
+    "url": "https://developer.download.nvidia.com/compute/cuda/redist/cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-13.2.75-archive.zip",
+    "sha256": "8c7f187543545cefdbf55f66ecb8c990e159e38a78694fda50e251fcb2f4fe5f",
+    "bytes": 3094062
+  },
+  {
+    "name": "cuda_cccl.zip",
+    "url": "https://developer.download.nvidia.com/compute/cuda/redist/cuda_cccl/windows-x86_64/cuda_cccl-windows-x86_64-13.2.75-archive.zip",
+    "sha256": "4c799e2c502ccc9a712d90baa102d9a2f6c50d6303f9e07a227ef4756c4d0a6a",
+    "bytes": 3519616
+  },
+  {
+    "name": "cuda_crt.zip",
+    "url": "https://developer.download.nvidia.com/compute/cuda/redist/cuda_crt/windows-x86_64/cuda_crt-windows-x86_64-13.2.78-archive.zip",
+    "sha256": "0e19f9d23451d77e32794d53bb110a4eecb26d9542391dbb3f997a688c9ddecc",
+    "bytes": 139371
+  },
+  {
+    "name": "libnvvm.zip",
+    "url": "https://developer.download.nvidia.com/compute/cuda/redist/libnvvm/windows-x86_64/libnvvm-windows-x86_64-13.2.78-archive.zip",
+    "sha256": "2cbd83a3d8bd594cb53cb1b7d0e129b0931f21915aa61c71c7491374b23e9b62",
+    "bytes": 55236155
+  },
+  {
+    "name": "cuda_tileiras.zip",
+    "url": "https://developer.download.nvidia.com/compute/cuda/redist/cuda_tileiras/windows-x86_64/cuda_tileiras-windows-x86_64-13.2.78-archive.zip",
+    "sha256": "a1843d3c52e89a4ad0190209649a336e5fe24e00089377b65c7092a7127fac3f",
+    "bytes": 28614616
+  },
+  {
+    "name": "libcufft.zip",
+    "url": "https://developer.download.nvidia.com/compute/cuda/redist/libcufft/windows-x86_64/libcufft-windows-x86_64-12.2.0.46-archive.zip",
+    "sha256": "905cac4d62038f5fe0a2e12f0b6df6fa5ba2341bc34f7f2bf393edb01fe4128b",
+    "bytes": 216183814
+  },
+  {
+    "name": "cuda_cuobjdump.zip",
+    "url": "https://developer.download.nvidia.com/compute/cuda/redist/cuda_cuobjdump/windows-x86_64/cuda_cuobjdump-windows-x86_64-13.2.78-archive.zip",
+    "sha256": "f41fd7ecb9de9db155a56aaf47d93ae407b73684ec434edd17c2637ddef9563e",
+    "bytes": 6190179
+  },
+  {
+    "name": "qtbase.7z",
+    "url": "https://download.qt.io/online/qtsdkrepository/windows_x86/desktop/qt6_6101/qt6_6101/qt.qt6.6101.win64_msvc2022_64/6.10.1-0-202511161843qtbase-Windows-Windows_11_24H2-MSVC2022-Windows-Windows_11_24H2-X86_64.7z",
+    "sha256": "4de2db56548aa6084479210843a0905d7a3ae3539ef6b918ac88d12a5eeb8178",
+    "bytes": 42171066,
+    "mirror": "https://mirrors.tuna.tsinghua.edu.cn/qt/online/qtsdkrepository/windows_x86/desktop/qt6_6101/qt6_6101/qt.qt6.6101.win64_msvc2022_64/6.10.1-0-202511161843qtbase-Windows-Windows_11_24H2-MSVC2022-Windows-Windows_11_24H2-X86_64.7z"
+  },
+  {
+    "name": "qtsvg.7z",
+    "url": "https://download.qt.io/online/qtsdkrepository/windows_x86/desktop/qt6_6101/qt6_6101/qt.qt6.6101.win64_msvc2022_64/6.10.1-0-202511161843qtsvg-Windows-Windows_11_24H2-MSVC2022-Windows-Windows_11_24H2-X86_64.7z",
+    "sha256": "78949d2c42d9a35ef9d3bf376bec75de2321573de4c60cf0326f6f4b3d0f79c7",
+    "bytes": 661125,
+    "mirror": "https://mirrors.tuna.tsinghua.edu.cn/qt/online/qtsdkrepository/windows_x86/desktop/qt6_6101/qt6_6101/qt.qt6.6101.win64_msvc2022_64/6.10.1-0-202511161843qtsvg-Windows-Windows_11_24H2-MSVC2022-Windows-Windows_11_24H2-X86_64.7z"
+  },
+  {
+    "name": "qttools.7z",
+    "url": "https://download.qt.io/online/qtsdkrepository/windows_x86/desktop/qt6_6101/qt6_6101/qt.qt6.6101.win64_msvc2022_64/6.10.1-0-202511161843qttools-Windows-Windows_11_24H2-MSVC2022-Windows-Windows_11_24H2-X86_64.7z",
+    "sha256": "273d5fde0844cf68b025d66ba4a57faad23c8274fe3ec98e539d44d1b8f8fb1a",
+    "bytes": 26891597,
+    "mirror": "https://mirrors.tuna.tsinghua.edu.cn/qt/online/qtsdkrepository/windows_x86/desktop/qt6_6101/qt6_6101/qt.qt6.6101.win64_msvc2022_64/6.10.1-0-202511161843qttools-Windows-Windows_11_24H2-MSVC2022-Windows-Windows_11_24H2-X86_64.7z"
+  },
+  {
+    "name": "opencv-4.12.0-windows.exe",
+    "url": "https://github.com/opencv/opencv/releases/download/4.12.0/opencv-4.12.0-windows.exe",
+    "sha256": "b753b14d880b9bc8d89d6acd3b665c040baec0211078435432fcae117db707af",
+    "bytes": 186838616
+  },
+  {
+    "name": "cmake.zip",
+    "url": "https://github.com/Kitware/CMake/releases/download/v4.2.1/cmake-4.2.1-windows-x86_64.zip",
+    "sha256": "dfc2b2afac257555e3b9ce375b12b2883964283a366c17fec96cf4d17e4f1677",
+    "bytes": 50046734
+  },
+  {
+    "name": "ninja.zip",
+    "url": "https://github.com/ninja-build/ninja/releases/download/v1.12.1/ninja-win.zip",
+    "sha256": "f550fec705b6d6ff58f2db3c374c2277a37691678d6aba463adcbb129108467a",
+    "bytes": 275425
+  },
+  {
+    "name": "7zr.exe",
+    "url": "https://www.7-zip.org/a/7zr.exe",
+    "sha256": "256feca8e274e5da655e2a284fabafd9f554365eb164862089dacd4e8276d282",
+    "bytes": 602624
+  }
+]
