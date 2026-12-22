@@ -91,6 +91,18 @@ int main(int argc, char **argv)
                              if (label == wanted)
                                  ok = success;
                          });
+        bool blocked = false;
+        QObject::connect(&motor, &ct::KohzuController::logMessage, [&](const QString &text) {
+            blocked = text.contains(QStringLiteral("BL13HB OFFLINE: Kohzu connection blocked."));
+        });
+        motor.connectToController("localhost", port);
+        insist(blocked && !connected, "Simulator must reject other host strings");
+        blocked = false;
+        const QString name = app.applicationName();
+        app.setApplicationName("XStream_BL13HB_OFFLINE");
+        motor.connectToController("127.0.0.1", port);
+        insist(blocked && !connected, "Offline GUI must reject even loopback connections");
+        app.setApplicationName(name);
         motor.connectToController("127.0.0.1", port);
         insist(connected, "Simulator connection failed");
         auto move = [&](int speed, qint64 target) {

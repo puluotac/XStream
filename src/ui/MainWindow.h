@@ -175,6 +175,7 @@ private:
     void stopReconstruction();
     void saveSlices();
     void updatePreviewSlice(const cv::Mat& slice, bool updateHistogram);
+    void showRightImage(const cv::Mat& image, bool updateHistogram, int projectionPhase);
     void renderPreviewWithCurrentWindow();
     void updateReconMethodUiState();
     void autoSelectZChunk();
@@ -591,6 +592,7 @@ private:
 
     ZoomPanImageView* cameraPreviewView_ = nullptr;
     ZoomPanImageView* reconPreviewView_ = nullptr;
+    int displayedProjectionPhase_ = -1; // -1 for CT, 0/1 for the two coverage maps
     QLabel* reconPixelLabel_ = nullptr;
     ContrastHistogramWidget* cameraHistogramWidget_ = nullptr;
     ContrastHistogramWidget* reconHistogramWidget_ = nullptr;

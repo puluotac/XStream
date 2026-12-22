@@ -2,7 +2,9 @@
 
 #include <cmath>
 
+#include <QCoreApplication>
 #include <QDateTime>
+#include <QNetworkProxy>
 #include <QRegularExpression>
 #include <QStringList>
 #include <QThread>
@@ -190,8 +192,17 @@ void KohzuController::connectToController(const QString& host, quint16 port)
 {
     closeConnection();
 
+    // Only the dedicated protocol test can connect to its local simulator.
+    if (QCoreApplication::applicationName() != QStringLiteral("ct_mosaic_motion_tests")
+        || host != QStringLiteral("127.0.0.1"))
+    {
+        emit connectionChanged(false);
+        emit logMessage(QStringLiteral("BL13HB OFFLINE: Kohzu connection blocked."));
+        return;
+    }
     socket_ = new QTcpSocket(this);
-    socket_->connectToHost(host, port);
+    socket_->setProxy(QNetworkProxy::NoProxy);
+    socket_->connectToHost(QHostAddress::LocalHost, port);
     if (!socket_->waitForConnected(kConnectTimeoutMs))
     {
         const QString error = socket_->errorString();

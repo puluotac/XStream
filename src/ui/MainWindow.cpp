@@ -918,7 +918,7 @@ MainWindow::MainWindow(QWidget* parent)
     : QMainWindow(parent)
 {
     writeStartupTrace(QStringLiteral("MainWindow ctor begin"));
-    setWindowTitle(QStringLiteral("C++ CT Workstation v1"));
+    setWindowTitle(QStringLiteral("XStream BL13HB OFFLINE | No camera or motor connection"));
     resize(1850, 980);
     cameraPreviewFitInitialized_ = false;
     reconPreviewFitInitialized_ = false;
@@ -939,8 +939,11 @@ MainWindow::MainWindow(QWidget* parent)
 
     auto* hardwareScroll = new QScrollArea(central);
     hardwareScroll->setWidgetResizable(true);
-    hardwareScroll->setFixedWidth(540);
-    hardwareScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    // Let the hardware panel grow on the workstation. If a smaller screen
+    // cannot fit the motor grid, keep its rightmost controls reachable.
+    hardwareScroll->setMinimumWidth(510);
+    hardwareScroll->setMaximumWidth(600);
+    hardwareScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     auto* hardwareHost = new QWidget(hardwareScroll);
     auto* hardwareLayout = new QVBoxLayout(hardwareHost);
     hardwareLayout->setContentsMargins(6, 6, 6, 6);
@@ -953,6 +956,7 @@ MainWindow::MainWindow(QWidget* parent)
     cameraForm->setVerticalSpacing(4);
     cameraForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
     cameraStateLabel_ = new QLabel(QStringLiteral("Idle"), cameraGroup);
+    cameraStateLabel_->setWordWrap(true);
     cameraExposureSpin_ = makeSpin<QDoubleSpinBox>(cameraGroup, 1.0, 600000.0, 1.0);
     cameraExposureSpin_->setValue(10.0);
     cameraExposureSpin_->setDecimals(0);
@@ -1044,7 +1048,7 @@ MainWindow::MainWindow(QWidget* parent)
     motorConnectForm->setContentsMargins(8, 8, 8, 8);
     motorConnectForm->setHorizontalSpacing(6);
     motorConnectForm->setVerticalSpacing(4);
-    motorHostEdit_ = new QLineEdit(QStringLiteral("10.30.92.201"), motorConnectGroup);
+    motorHostEdit_ = new QLineEdit(motorConnectGroup);
     motorPortSpin_ = makeSpin<QSpinBox>(motorConnectGroup, 1, 65535, 1);
     motorPortSpin_->setValue(12321);
     motorHostEdit_->hide();
@@ -1206,7 +1210,10 @@ MainWindow::MainWindow(QWidget* parent)
     ctPvcamRingLabel_ = new QLabel(QStringLiteral("Inactive"), ctGroup);
     ctBufferLabel_ = new QLabel(QStringLiteral("0 / 128 frames, 0.0 / 2.5 GiB"), ctGroup);
     ctFrameTimingLabel_ = new QLabel(QStringLiteral("-"), ctGroup);
-    ctFrameTimingLabel_->setWordWrap(true);
+    // Long status and timing text must not push the motor Go column out of view.
+    for (auto* label : {ctStatusLabel_, ctTimingLabel_, ctWriterLabel_, ctPvcamRingLabel_,
+                        ctBufferLabel_, ctFrameTimingLabel_})
+        label->setWordWrap(true);
     ctStartButton_ = new QPushButton(QStringLiteral("Start"), ctGroup);
     ctStopButton_ = new QPushButton(QStringLiteral("Stop"), ctGroup);
     ctStopButton_->setEnabled(false);
@@ -1232,8 +1239,8 @@ MainWindow::MainWindow(QWidget* parent)
     auto* ctStatusLayout = new QHBoxLayout();
     ctStatusLayout->setContentsMargins(0, 0, 0, 0);
     ctStatusLayout->setSpacing(8);
-    ctStatusLayout->addWidget(ctStatusLabel_, 1);
-    ctStatusLayout->addWidget(ctTimingLabel_, 0);
+    ctStatusLayout->addWidget(ctStatusLabel_);
+    ctStatusLayout->addWidget(ctTimingLabel_, 1);
     auto* ctStatusWidget = new QWidget(ctGroup);
     ctStatusWidget->setLayout(ctStatusLayout);
     ctForm->addRow(QStringLiteral("Beginning Angle"), ctBeginningAngleSpin_);
@@ -1416,7 +1423,7 @@ MainWindow::MainWindow(QWidget* parent)
     hardwareLayout->addWidget(axisGroup);
     hardwareLayout->addStretch();
     hardwareScroll->setWidget(hardwareHost);
-    mainLayout->addWidget(hardwareScroll);
+    mainLayout->addWidget(hardwareScroll, 2);
 
     auto* scroll = new QScrollArea(central);
     scroll->setWidgetResizable(true);
@@ -1625,7 +1632,7 @@ MainWindow::MainWindow(QWidget* parent)
     cameraPanelLayout->addWidget(cameraTitle);
     cameraPreviewView_ = new ZoomPanImageView(cameraPanel);
     cameraPreviewView_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
-    cameraPreviewView_->setMinimumSize(420, 320);
+    cameraPreviewView_->setMinimumSize(200, 240);
     cameraPanelLayout->addWidget(cameraPreviewView_, 1);
     cameraPixelLabel_ = new QLabel(QStringLiteral("Camera x=- y=- value=-"), cameraPanel);
     cameraPixelLabel_->setStyleSheet("color:#dddddd;background:#2a2a2a;padding:3px 6px;border-radius:3px;");
@@ -1649,7 +1656,7 @@ MainWindow::MainWindow(QWidget* parent)
     reconPanelLayout->addWidget(reconTitle);
     reconPreviewView_ = new ZoomPanImageView(reconPanel);
     reconPreviewView_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
-    reconPreviewView_->setMinimumSize(420, 320);
+    reconPreviewView_->setMinimumSize(200, 240);
     reconPanelLayout->addWidget(reconPreviewView_, 1);
     reconPixelLabel_ = new QLabel(QStringLiteral("Recon x=- y=- value=-"), reconPanel);
     reconPixelLabel_->setStyleSheet("color:#dddddd;background:#2a2a2a;padding:3px 6px;border-radius:3px;");
@@ -1685,7 +1692,7 @@ MainWindow::MainWindow(QWidget* parent)
     buttonLayout->addWidget(saveButton_);
     controlLayout->addLayout(buttonLayout);
     rightLayout->addWidget(controlContainer);
-    mainLayout->addWidget(rightPanel, 1);
+    mainLayout->addWidget(rightPanel, 3);
     reconstructionTabs_ = new QTabWidget(central);
     reconstructionTabs_->setObjectName("reconstructionTabs");
     reconstructionTabs_->setFixedWidth(350);
@@ -1704,9 +1711,8 @@ MainWindow::MainWindow(QWidget* parent)
     startCameraWorker();
     writeStartupTrace(QStringLiteral("Camera worker started; starting motor worker"));
     startMotorWorker();
-    writeStartupTrace(QStringLiteral("Motor worker started; scheduling motor connect"));
+    writeStartupTrace(QStringLiteral("BL13HB OFFLINE: automatic motor connection disabled"));
     updateMotorUiEnabled();
-    if (!qEnvironmentVariableIsSet("CT_UI_SMOKE")) QTimer::singleShot(0, this, &MainWindow::requestMotorConnect);
 
     writeStartupTrace(QStringLiteral("Connecting UI signals"));
     connect(cameraSnapButton_, &QPushButton::clicked, this, &MainWindow::snapCameraFrame);
@@ -1896,8 +1902,7 @@ MainWindow::MainWindow(QWidget* parent)
             QTimer::singleShot(static_cast<int>(kReconQueueCameraSettleMs), this, &MainWindow::startNextQueuedReconstruction);
         }
     });
-    QTimer::singleShot(1000, this, &MainWindow::maybeStartCtSmokeAutostart);
-    QTimer::singleShot(1000, this, &MainWindow::maybeStartCtReplayAutostart);
+    // Offline handoff: no environment-driven automatic acquisition or replay.
 }
 
 MainWindow::~MainWindow()
@@ -7564,11 +7569,27 @@ void MainWindow::saveSlices()
 
 void MainWindow::updatePreviewSlice(const cv::Mat& slice, bool updateHistogram)
 {
+    showRightImage(slice,updateHistogram,-1);
+}
+
+void MainWindow::showRightImage(const cv::Mat& slice, bool updateHistogram, int projectionPhase)
+{
     if (slice.empty())
     {
         return;
     }
 
+    if (displayedProjectionPhase_ != projectionPhase)
+    {
+        displayedProjectionPhase_ = projectionPhase;
+        reconHistogramWidget_->resetWindow();
+        reconPreviewFitInitialized_ = false;
+        updateHistogram = true;
+        findChild<QLabel*>("rightHistogramTitle")->setText(projectionPhase < 0
+            ? QStringLiteral("Slice Contrast") : QStringLiteral("Projection Contrast"));
+        if (projectionPhase < 0)
+            findChild<QLabel*>("rightImageTitle")->setText(QStringLiteral("CT Reconstruction Slice"));
+    }
     lastRawReconPreviewSlice_ = slice.clone();
     if (updateHistogram)
     {
@@ -7835,17 +7856,7 @@ void MainWindow::configureMotorAxes()
 
 void MainWindow::requestMotorConnect()
 {
-    if (!kohzuController_)
-    {
-        return;
-    }
-    motorConnectionLabel_->setText(QStringLiteral("Connecting"));
-    QMetaObject::invokeMethod(
-        kohzuController_,
-        "connectToController",
-        Qt::QueuedConnection,
-        Q_ARG(QString, motorHostEdit_->text().trimmed()),
-        Q_ARG(quint16, static_cast<quint16>(motorPortSpin_->value())));
+    appendLog(QStringLiteral("BL13HB OFFLINE: motor connections disabled."));
 }
 
 void MainWindow::updateMotorAxisPosition(int axis, qint64 positionPulse, const QString& statusRaw)

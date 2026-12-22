@@ -4,6 +4,7 @@
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonArray>
+#include <QLabel>
 #include <QLineEdit>
 #include <QDoubleSpinBox>
 #include <QSpinBox>
@@ -38,7 +39,19 @@ void MainWindow::startPendingProjectionStitch() {
         try{
             auto result=stitchProjectionPreview(path,manifest,pixel,save,projectionStitchCancel_,[this,generation](int phase,const ProjectionMap& map){
                 QMetaObject::invokeMethod(this,[this,generation,phase,map]{if(shuttingDown_||generation!=projectionStitchGeneration_)return;
+                    const bool firstMap=projectionMaps_[phase].image.empty();
                     projectionMaps_[phase]=map;
+                    // R0 is recomputed on each R90 update. Never flash the
+                    // completed first view over the newer second view.
+                    if ((phase==0 && !projectionMaps_[1].image.empty()) || controller_.isBusy() ||
+                        mosaicReconBusy_ || mosaicFormalMode_ || ctRunning_) return;
+                    if (firstMap) reconPreviewFitInitialized_=false;
+                    findChild<QLabel*>("rightImageTitle")->setText(
+                        QStringLiteral("Mosaic %1/Z  ·  %2/%3")
+                            .arg(phase ? "X90" : "X0")
+                            .arg(map.report.value("CAPTURED").toInt())
+                            .arg(map.report.value("PLANNED").toInt()));
+                    showRightImage(map.image,true,phase);
                 },Qt::QueuedConnection);
             });output=result.outputDirectory;
         }catch(const std::exception& e){failure=QString::fromUtf8(e.what());}
@@ -74,7 +87,14 @@ void MainWindow::runProjectionPreviewSmoke(){
             if(mosaicRunning_||projectionStitchBusy_||projectionStitchPending_)return;poll->stop();
             bool ok=false;auto flats=mosaicPreviewRecord_.value("FLATS").toObject();
             if(mode=="zero"||mode=="limits")ok=mosaicPreviewRecord_.isEmpty();
-            else if(mode!="ok")ok=!mosaicPreviewRecord_.value("COMPLETED").toBool()&&mosaicPreviewTiles_.isEmpty();
+            else if(mode=="dark"||mode=="dark90"){
+                const auto error=mosaicPreviewRecord_.value("ERROR").toString();
+                ok=!mosaicPreviewRecord_.value("COMPLETED").toBool()&&mosaicPreviewTiles_.size()==(mode=="dark"?0:4)
+                    &&error.startsWith(mode=="dark"?"R0":"R90")&&error.contains(QStringLiteral("接近无光"))
+                    &&error.contains(QStringLiteral("Y 未自动回位"))&&motorAxes_["Y"].currentValue==50;
+                if(mode=="dark90")ok=ok&&displayedProjectionPhase_==0&&!lastRawReconPreviewSlice_.empty();
+            }
+            else if(mode!="ok"&&mode!="clipped")ok=!mosaicPreviewRecord_.value("COMPLETED").toBool()&&mosaicPreviewTiles_.isEmpty();
             else{
                 ok=mosaicPreviewRecord_.value("COMPLETED").toBool()&&mosaicPreviewTiles_.size()==8&&flats.size()==2&&motorAxes_["Y"].currentValue==100;
                 ok=ok&&mosaicPreviewRecord_.value("PIXEL_UM").toDouble()==0.65;
@@ -84,6 +104,9 @@ void MainWindow::runProjectionPreviewSmoke(){
                     const bool flat=t["FLAT"].toBool();ok=ok&&(t["Y"].toDouble()==(flat?50:100));
                     if(flat){ok=ok&&(exposures==0||exposures==5);++flatCount;}++exposures;}
                 ok=ok&&exposures==10&&flatCount==2;
+                ok=ok&&displayedProjectionPhase_==1&&!lastRawReconPreviewSlice_.empty()
+                    &&findChild<QLabel*>("rightImageTitle")->text().contains("X90/Z")
+                    &&findChild<QLabel*>("rightImageTitle")->text().endsWith("4/4");
                 for(const auto& phase:{QString("R0"),QString("R90")}){auto f=flats.value(phase).toObject();ok=ok&&f["COMPLETED"].toBool()&&f["X0_UM"].toDouble()==123&&f["X90_UM"].toDouble()==456&&f["Z_UM"].toDouble()==789;}
                 ok=ok&&motorAxes_["X0"].currentValue==123&&motorAxes_["X90"].currentValue==456&&motorAxes_["Z"].currentValue==789&&motorAxes_["R"].currentValue==12.5;
                 for(int phase=0;phase<2;++phase)ok=ok&&projectionMaps_[phase].report.value("FLAT_CORRECTION").toObject().value("APPLIED").toBool()
@@ -119,7 +142,12 @@ void MainWindow::runProjectionPreviewSmoke(){
     }
     requestProjectionStitch(qEnvironmentVariable("CT_PROJECTION_PREVIEW_TEST"),true);
     auto* poll=new QTimer(this);connect(poll,&QTimer::timeout,this,[this,poll]{if(projectionStitchBusy_||projectionStitchPending_)return;
-        poll->stop();bool ok=!projectionMaps_[0].image.empty()&&!projectionMaps_[1].image.empty();
+        poll->stop();bool ok=!projectionMaps_[0].image.empty()&&!projectionMaps_[1].image.empty()
+            &&displayedProjectionPhase_==1&&!lastRawReconPreviewSlice_.empty()&&currentReconPreviewWindow_.isValid();
+        grab().save(QDir(qEnvironmentVariable("CT_UI_SMOKE")).filePath("projection_maps.png"));
+        updatePreviewSlice(cv::Mat(32,32,CV_32F,cv::Scalar(0.2)),true);
+        ok=ok&&displayedProjectionPhase_==-1&&findChild<QLabel*>("rightImageTitle")->text()=="CT Reconstruction Slice"
+            &&findChild<QLabel*>("rightHistogramTitle")->text()=="Slice Contrast";
         QCoreApplication::exit(ok?0:12);});poll->start(100);
     QTimer::singleShot(120000,this,[]{QCoreApplication::exit(13);});
 }

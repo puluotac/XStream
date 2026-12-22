@@ -3,10 +3,12 @@
 ## BL16U2 当前流程
 
 1. 在左侧 Mosaic 填写 X0、X90、Z 的起点、带符号步距、位置数以及标定像素尺寸。位置数包括起点。两张预览使用同一组 Z 高度。
-2. 预览分别在起始角和起始角加 90° 拍摄。每个方向各拍一张平场，完成后输出 R0、R90 的拼图和诊断记录。正常结束时返回设定起点。预览可根据图像细化重叠位置。
+2. 预览分别在起始角和起始角加 90° 拍摄。每个方向先拍一张平场，拍到样品投影后在空闲的右侧图窗逐步显示 X0/Z、X90/Z 拼图和已拍数量。完成后输出 R0、R90 的拼图和诊断记录。正常结束时返回设定起点。
 3. 正式采集选择步进或飞扫，启动时冻结本组 CT 重建参数。每块写盘并校验完毕即进入现有重建队列，后续采集可与单块重建并行。各块独立估算 COR，采用 OfflineFBP、两侧各外扩 256 像素、Taper 为 0，写出未拉伸的 float32 TIFF。
 4. 全部单块重建完成后，在右侧 Mosaic Recon 选择正式采集的 `mosaic_manifest.json`，填写拼接 R，点击 `Start Mosaic Recon`。输出位于清单旁的 `MosaicRecon_R数值`。已有输出、重启或需要补算时，使用「检查并继续重建、配准和拼接」。
 5. 正式采集的步进和飞扫均启用原始图像掉光检查。掉光、中断或需要返工时，选择左侧「检查并续采 / 指定整套补拍」。详见[断点恢复与掉光检查](mosaic_resume.md)。
+
+预览只在 16 位平场中至少 99% 的像素灰度不超过 1024 时按接近无光中断。饱和点不触发中断，平场零值处保留对应样品像素的原灰度。原始 TIFF 不变。缺文件、尺寸或格式错误仍会中断。若拍平场时中断，Y 不会自动回位，重新预览前需确认样品位置。正式 CT 的掉光检查独立执行。
 
 单块重建写完后，后台开始匹配已完成的邻块。后续采集和单块重建照常进行。开始正式拼接时，程序复用半径、切片和重建记录均匹配的观察结果，补算剩余邻接关系，再对全网格统一求解。改 Alpha 或去环参数后，程序检查 COR 等几何参数，并在每对邻块的多个高度抽查已有配准。抽查失败会重新配准。
 
@@ -199,19 +201,19 @@ Hardware-free tests do not establish actual reverse-motion angle accuracy or ima
 an illuminated forward/reverse comparison with the current sample and exposure.
 
 
-## Current right Mosaic page: projection previews (2026-11-20)
+## Projection previews
 
-The previous GUI tile-reconstruction/volume-stitch workflow has been removed. Use Open preview manifest
-with mosaic_preview_manifest.json, choose Beginning angle or Beginning+90, and Restitch and save overview TIFFs.
-During left coverage preview, completed frames automatically update this page in the background. Full-resolution
+During coverage preview, completed frames automatically update the right image view when it is free.
+The view switches from X0/Z to X90/Z when the second phase has specimen frames. Full-resolution
 R0_overview.tif, R90_overview.tif and preview_stitch.json are saved in a fresh PreviewStitch timestamp subdirectory.
-Borders/indices are display-only. At each R0/R90 phase start, X0/X90/Z are positioned at the configured
+At each R0/R90 phase start, X0/X90/Z are positioned at the configured
 starts, then Y moves from its frozen original position by Shared Y flat move. One flat is captured with
 the same exposure/ROI, saved to R0/Flat_0000001.tif or R90/Flat_0000001.tif, and recorded under FLATS.
 Verified Y return precedes every first specimen frame. The same Z rows are used for both phases.
 The right stitcher applies projection / matching phase flat * mean(flat), before registration and fusion.
-The overlap-estimated illumination fitting has been removed entirely. Missing/incomplete, wrong-size,
-zero-valued or saturated flats fail explicitly; old flat-less previews require a new acquisition.
+Missing, incomplete, wrong-sized or non-uint16 flats fail explicitly. Preview stops for low light only if
+at least 99% of the flat pixels are at or below 1024. Zero denominators retain the original projection
+pixel. Clipped flat pixels are accepted. This check does not change formal CT beam monitoring.
 No dark subtraction or additional gain fitting is used. Original projection/flat TIFFs remain unchanged.
  Position/direction uncertainty is shown explicitly. Existing low-texture data may remain
 at mechanical placements. Standard CT Recon remains separate, and formal Mosaic queues verified tile reconstructions and starts them while subsequent tiles are acquired.

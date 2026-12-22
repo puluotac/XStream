@@ -15,6 +15,8 @@ struct ProjectionPreviewResult {
     std::array<ProjectionMap, 2> maps;
     QString outputDirectory;
 };
+// Both acquisition and stitching check the same unmodified uint16 flat.
+bool previewFlatIsDark(const cv::Mat& flat);
 ProjectionPreviewResult stitchProjectionPreview(const QString& manifestPath,
     const QJsonObject& manifest, double fallbackPixelUm, bool saveFullResolution,
     const std::atomic_bool& cancel,

@@ -719,8 +719,18 @@ void MainWindow::captureMosaicPreviewFrame(const QString& path)
     PvcamCaptureSettings settings; settings.frameCount = 1; settings.exposureValue = mosaicPreviewRecord_.value("EXPOSURE_VALUE").toDouble(); settings.exposureUnit = mosaicExposureUnitFromText(mosaicPreviewRecord_.value("EXPOSURE_UNIT").toString()); settings.roiX = mosaicPreviewRecord_.value("ROI_X").toInt(); settings.roiY = mosaicPreviewRecord_.value("ROI_Y").toInt(); settings.roiWidth = mosaicPreviewRecord_.value("IMAGE_WIDTH").toInt(); settings.roiHeight = mosaicPreviewRecord_.value("IMAGE_HEIGHT").toInt(); settings.saveRaw = true; settings.outputDir = QFileInfo(path).absolutePath(); settings.singleFramePath = path; settings.queueCapacity = 1; settings.previewIntervalMs = 0;
     if(qEnvironmentVariableIsSet("CT_UI_SMOKE")&&qEnvironmentVariableIsSet("CT_PREVIEW_FLAT_TEST")){
         auto trace=mosaicPreviewRecord_.value("TEST_TRACE").toArray();trace.append(QJsonObject{{"CAPTURE",QDir(mosaicRoot_).relativeFilePath(path)},{"Y",motorAxes_["Y"].currentValue},{"FLAT",mosaicPreviewFlatStage_==2}});mosaicPreviewRecord_["TEST_TRACE"]=trace;
-        const bool fail=qEnvironmentVariable("CT_PREVIEW_FLAT_TEST")=="capture_fail"&&mosaicPreviewFlatStage_==2;
-        bool ok=!fail&&writeImageFile(path,cv::Mat(settings.roiHeight,settings.roiWidth,CV_16U,cv::Scalar(mosaicPreviewFlatStage_==2?20000:10000)));
+        const auto mode=qEnvironmentVariable("CT_PREVIEW_FLAT_TEST");
+        const bool flat=mosaicPreviewFlatStage_==2;
+        cv::Mat frame(settings.roiHeight,settings.roiWidth,CV_16U,cv::Scalar(flat?20000:10000));
+        if(flat && mode=="clipped"){
+            frame.at<unsigned short>(0,0)=0;
+            frame.at<unsigned short>(1,1)=65535;
+        }
+        if(flat && (mode=="dark" || (mode=="dark90" && mosaicPreviewPhase_==1))){
+            frame.setTo(500);
+            frame.at<unsigned short>(0,0)=65535;
+        }
+        const bool ok=!(mode=="capture_fail"&&flat)&&writeImageFile(path,frame);
         const int generation=mosaicGeneration_;
         QTimer::singleShot(0,this,[this,ok,generation]{if(generation==mosaicGeneration_)finishMosaicPreviewCapture(ok,"simulated capture");});return;
     }
@@ -788,9 +798,15 @@ void MainWindow::finishMosaicPreviewCapture(bool ok, const QString& message)
         abortMosaic("Preview TIFF was not saved correctly or dimensions differ from requested ROI: "+mosaicPreviewCapturePath_);return;
     }
     if(mosaicPreviewFlatStage_==2){
-        double low=0,high=0;cv::minMaxLoc(saved,&low,&high);
-        if(low<=0||high>=65535){abortMosaic("Preview flat contains zero/saturated pixels; check illumination/exposure.");return;}
         const QString phase=mosaicPreviewPhase_?"R90":"R0";
+        if (previewFlatIsDark(saved)) {
+            const auto message=QStringLiteral("%1 平场接近无光（至少 99% 像素灰度 ≤ 1024）。已中断预览，"
+                                              "Y 未自动回位。请确认光束、曝光和 Y 样品位置 %2 µm。")
+                .arg(phase).arg(mosaicPreviewRecord_.value("Y_START_UM").toDouble());
+            abortMosaic(message);
+            ctStatusLabel_->setText(QStringLiteral("平场接近无光，请检查 Y 位置"));
+            return;
+        }
         auto flats=mosaicPreviewRecord_.value("FLATS").toObject();auto flat=flats.value(phase).toObject();
         flat["COMPLETED"]=true;flat["IMAGE_WIDTH"]=saved.cols;flat["IMAGE_HEIGHT"]=saved.rows;flats[phase]=flat;mosaicPreviewRecord_["FLATS"]=flats;
         mosaicPreviewFlatStage_=3;if(!writeMosaicPreviewManifest(false))return;

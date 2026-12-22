@@ -160,7 +160,7 @@ struct CtAcquisitionUiConfig
 
 struct KohzuUiConfig
 {
-    QString host = "10.30.92.201";
+    QString host;
     int port = 12321;
 };
 

@@ -25,6 +25,7 @@
 #include <vector>
 
 #ifdef CT_HAS_PVCAM
+#error "BL13HB offline bundle must not link PVCAM"
 #include <master.h>
 #include <pvcam.h>
 #endif
@@ -1025,7 +1026,6 @@ void PvcamCameraWorker::startCapture(const PvcamCaptureSettings& rawSettings)
     {
         settings.filePrefix = QStringLiteral("kinetix_frame_");
     }
-    const double exposureMs = std::max(0.001, exposureMilliseconds(settings.exposureValue, settings.exposureUnit));
 
     stopRequested_.store(false);
     droppedCount_ = 0;
@@ -1038,6 +1038,7 @@ void PvcamCameraWorker::startCapture(const PvcamCaptureSettings& rawSettings)
     emit captureFinished(false, QStringLiteral("PVCAM SDK was not found at build time."));
     return;
 #else
+    const double exposureMs = std::max(0.001, exposureMilliseconds(settings.exposureValue, settings.exposureUnit));
     bool sequenceInitialized = false;
 
     try

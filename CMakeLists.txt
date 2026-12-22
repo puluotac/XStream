@@ -23,13 +23,10 @@ find_package(Qt6 6.6 REQUIRED COMPONENTS Core Gui Widgets Network)
 find_package(OpenCV REQUIRED)
 find_package(CUDAToolkit REQUIRED)
 
-set(PVCAM_SDK_ROOT "C:/Program Files/Photometrics/PVCamSDK" CACHE PATH "Teledyne Photometrics PVCAM SDK root")
-set(PVCAM_INCLUDE_DIR "${PVCAM_SDK_ROOT}/Inc")
-set(PVCAM_LIBRARY "${PVCAM_SDK_ROOT}/Lib/amd64/pvcam64.lib")
+# BL13HB handoff: this source tree is exclusively for offline validation.
+# Always exclude the acquisition SDK, even on hosts with PVCAM installed.
 set(PVCAM_FOUND OFF)
-if (EXISTS "${PVCAM_INCLUDE_DIR}/pvcam.h" AND EXISTS "${PVCAM_INCLUDE_DIR}/master.h" AND EXISTS "${PVCAM_LIBRARY}")
-    set(PVCAM_FOUND ON)
-endif()
+message(STATUS "BL13HB OFFLINE ONLY: no PVCAM and no hardware connections")
 
 qt_standard_project_setup()
 
@@ -223,7 +220,7 @@ if(CT_SOURCE_REVISION STREQUAL "")
 endif()
 target_compile_definitions(ct_workstation_app
     PRIVATE
-        CT_STREAM_VERSION=\"${PROJECT_VERSION}+${CT_SOURCE_REVISION}\"
+        CT_STREAM_VERSION=\"0.1.0+BL13HB-offline-46137c6-local\"
 )
 
 target_link_libraries(ct_workstation_app
@@ -369,7 +366,7 @@ if (PVCAM_FOUND)
             ${OpenCV_LIBS}
     )
 else()
-    message(WARNING "PVCAM SDK not found. Set PVCAM_SDK_ROOT to build pvcam_smoke_test.")
+    message(STATUS "BL13HB offline build: camera utilities omitted")
 endif()
 
 add_executable(ct_mosaic tools/ct_mosaic.cpp)
@@ -385,7 +382,7 @@ target_link_libraries(ct_mosaic_fly_tests PRIVATE ct_workstation_core Qt6::Core)
 add_test(NAME ct_mosaic_fly_tests COMMAND ct_mosaic_fly_tests)
 set_tests_properties(ct_mosaic_fly_tests PROPERTIES TIMEOUT 90)
 
-set(CT_APP_OUTPUT_NAME "ct_workstation_app" CACHE STRING "Application binary filename")
+set(CT_APP_OUTPUT_NAME "XStream_BL13HB_OFFLINE")
 set_target_properties(ct_workstation_app PROPERTIES OUTPUT_NAME "${CT_APP_OUTPUT_NAME}")
 
 add_executable(ct_projection_preview_tests tests/projection_preview_tests.cpp)

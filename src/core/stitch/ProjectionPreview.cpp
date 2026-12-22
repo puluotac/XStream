@@ -129,6 +129,15 @@ void saveMap(const QString& path,const std::vector<Tile>& tiles,cv::Point2d orig
     check(cancel);if(!file.commit())throw std::runtime_error("Cannot commit overview TIFF.");
 }
 }
+bool previewFlatIsDark(const cv::Mat& flat)
+{
+    // Use the same 16-bit dark level as the Kinetix beam check. Isolated
+    // hot pixels cannot turn a dark exposure into a valid flat.
+    constexpr int darkLevel = 1024;
+    return flat.empty() || flat.type()!=CV_16UC1 ||
+           size_t(cv::countNonZero(flat > darkLevel)) <= flat.total()/100;
+}
+
 ProjectionPreviewResult stitchProjectionPreview(const QString& manifestPath,const QJsonObject& manifest,double fallbackPixelUm,
     bool saveFullResolution,const std::atomic_bool& cancel,const std::function<void(int,const ProjectionMap&)>& progress){
     if(manifest.value("TYPE").toString()!="CT_STREAM_MOSAIC_PREVIEW")throw std::runtime_error("Select a projection preview manifest, not a formal CT manifest.");
@@ -152,9 +161,14 @@ ProjectionPreviewResult stitchProjectionPreview(const QString& manifestPath,cons
         QString flatPath=flatRecord.value("FILE").toString();if(QDir::isRelativePath(flatPath))flatPath=root.filePath(flatPath);
         auto flat=readImageFile(flatPath);
         if(flat.type()!=CV_16UC1||flat.cols!=width||flat.rows!=height)throw std::runtime_error((name+" flat is missing or has incompatible dimensions/type.").toStdString());
-        double low=0,high=0;cv::minMaxLoc(flat,&low,&high);
-        if(low<=0||high>=65535)throw std::runtime_error((name+" flat contains zero/saturated pixels; check illumination and exposure and reacquire.").toStdString());
-        const double flatMean=cv::mean(flat)[0];cv::Mat gain;flat.convertTo(gain,CV_32F);cv::divide(flatMean,gain,gain);
+        if(previewFlatIsDark(flat))throw std::runtime_error((name+" preview flat is nearly dark (at least 99% at or below 1024). Check beam and exposure.").toStdString());
+        const double flatMean=cv::mean(flat)[0];
+        cv::Mat gain;
+        flat.convertTo(gain,CV_32F);
+        // A zero denominator has no measured gain. Leave that projection
+        // pixel unchanged. A clipped, nonzero flat is still a finite divisor.
+        gain.setTo(flatMean,flat==0);
+        cv::divide(flatMean,gain,gain);
         QJsonObject flatReport{{"APPLIED",true},{"FILE",QDir(root).relativeFilePath(flatPath)},{"MEAN",flatMean},{"METHOD","projection / flat * mean(flat); no dark"}};
         std::vector<Tile> tiles;
         for(const auto& v:manifest.value("TILES").toArray()){auto o=v.toObject();if(o.value("PHASE").toString()!=name||!o.value("COMPLETED").toBool())continue;

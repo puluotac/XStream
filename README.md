@@ -1,3 +1,7 @@
+# BL13HB 离线移植分支
+
+**BL13HB 的 Codex 请先读 [协作入口](BL13HB/README.md) 和 [驱动任务 G01](BL13HB/from-BL16U2/G01.md)。** 本分支只做离线验证。下方为 BL16U2 原项目说明，现场配置不适用于 BL13HB。
+
 # CT Stream Workstation
 
 Windows C++/Qt6/CUDA workstation for BL16U2-style parallel-beam CT acquisition,

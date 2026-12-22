@@ -102,9 +102,34 @@ int main(int argc,char** argv){QCoreApplication app(argc,argv);try{
     }
     auto missingFlat=manifest;missingFlat.remove("FLATS");bool rejected=false;
     try{stitchProjectionPreview(path,missingFlat,0,false,cancel);}catch(...){rejected=true;}require(rejected,"Missing flat must fail explicitly");
-    for(int kind=0;kind<3;++kind){cv::Mat invalid(kind==0?h-1:h,w,CV_16U,cv::Scalar(kind==1?0:kind==2?65535:1000));
+    cv::Mat boundary(100,100,CV_16U,cv::Scalar(1024));
+    boundary.row(0).setTo(65535);
+    require(previewFlatIsDark(boundary),"Exactly 99 percent dark must stop");
+    boundary.at<unsigned short>(1,0)=1025;
+    require(!previewFlatIsDark(boundary),"More than one percent lit must continue");
+    for(int kind=0;kind<4;++kind){cv::Mat invalid(kind==0?h-1:h,w,kind==3?CV_8U:CV_16U,cv::Scalar(kind==1?0:kind==2?500:20000));
+        if(kind==2)invalid.at<unsigned short>(0,0)=65535;
         require(writeImageFile(flats["R0"].toObject()["FILE"].toString(),invalid),"invalid flat");rejected=false;
-        try{stitchProjectionPreview(path,manifest,0,false,cancel);}catch(...){rejected=true;}require(rejected,"Invalid flat dimensions/zero/saturation rejected");}
+        try{stitchProjectionPreview(path,manifest,0,false,cancel);}catch(...){rejected=true;}require(rejected,"Reject wrong dimensions/type or near-dark flat");}
+    auto single=manifest;single["TILES"]=QJsonArray{tiles[0]};
+    single["X0_COUNT"]=1;single["Z_COUNT"]=1;
+    const auto flatPath=flats["R0"].toObject()["FILE"].toString();
+    cv::Mat clipped(h,w,CV_16U,cv::Scalar(20000));
+    clipped.at<unsigned short>(30,40)=0;
+    clipped.at<unsigned short>(31,41)=65535;
+    require(writeImageFile(flatPath,clipped),"write clipped flat");
+    auto preview=stitchProjectionPreview(path,single,0,true,cancel);
+    auto source=readImageFile(tiles[0].toObject()["FILE"].toString());
+    auto disk=readImageFile(QDir(preview.outputDirectory).filePath("R0_overview.tif"));
+    require(cv::checkRange(preview.maps[0].image),"Correction is finite");
+    require(std::abs(preview.maps[0].image.at<float>(30,40)-source.at<unsigned short>(30,40))<0.1
+            &&disk.at<unsigned short>(30,40)==source.at<unsigned short>(30,40),"Zero flat leaves pixel unchanged");
+    require(std::abs(preview.maps[0].image.at<float>(31,41)-source.at<unsigned short>(31,41)*cv::mean(clipped)[0]/65535.)<0.1,
+            "Clipped flat permits finite correction");
+    require(cv::norm(clipped,readImageFile(flatPath),cv::NORM_INF)==0,"Preserve original flat");
+    clipped.setTo(65535);
+    require(writeImageFile(flatPath,clipped),"write fully clipped flat");
+    require(!stitchProjectionPreview(path,single,0,false,cancel).maps[0].image.empty(),"Clipping alone must not stop preview");
     for(const auto& phase:{QString("R0"),QString("R90")})require(writeImageFile(flats[phase].toObject()["FILE"].toString(),cv::Mat(h,w,CV_16U,cv::Scalar(30000))),"restore flat");
     // Weak texture must not be forced into a confident match.
     for(auto v:tiles)require(writeImageFile(v.toObject().value("FILE").toString(),cv::Mat(h,w,CV_16U,cv::Scalar(500))),"blank tiles");
