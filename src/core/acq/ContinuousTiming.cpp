@@ -354,11 +354,12 @@ ContinuousTimingStats ContinuousTimingTracker::snapshot(bool includeFinalAnalysi
 }
 
 FlyTimingPlan makeFlyTimingPlan(double totalAngleDeg, int projectionCount, double allowedBlurPx,
-    double roiRadiusPx, double exposureMs, double rawFramePeriodMs)
+    double roiRadiusPx, double exposureMs, double rawFramePeriodMs, double rowSpanMs)
 {
     FlyTimingPlan plan;
     if (!(totalAngleDeg > 0.0) || projectionCount <= 0 || !(allowedBlurPx > 0.0)
-        || !(roiRadiusPx > 0.0) || !(exposureMs > 0.0) || !(rawFramePeriodMs > 0.0))
+        || !(roiRadiusPx > 0.0) || !(exposureMs > 0.0) || !(rawFramePeriodMs > 0.0)
+        || !std::isfinite(rowSpanMs) || rowSpanMs < 0.0)
     {
         plan.error = QStringLiteral("Fly timing inputs must all be positive.");
         return plan;
@@ -366,7 +367,9 @@ FlyTimingPlan makeFlyTimingPlan(double totalAngleDeg, int projectionCount, doubl
 
     const double radiansToDegrees = 180.0 / std::acos(-1.0);
     plan.blurAngleDeg = std::atan(allowedBlurPx / roiRadiusPx) * radiansToDegrees;
-    plan.maxFlySpeedDegPerSec = plan.blurAngleDeg / (exposureMs / 1000.0);
+    // Conservative motion budget from the first row opening to the last row
+    // closing. Individual rows still expose for exposureMs only.
+    plan.maxFlySpeedDegPerSec = plan.blurAngleDeg / ((exposureMs + rowSpanMs) / 1000.0);
     plan.angleStepDeg = totalAngleDeg / static_cast<double>(projectionCount);
     if (!(plan.maxFlySpeedDegPerSec > 0.0) || !std::isfinite(plan.maxFlySpeedDegPerSec))
     {

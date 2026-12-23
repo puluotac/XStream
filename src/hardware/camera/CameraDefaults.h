@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/acq/OrcaReadout.h"
 #include <algorithm>
 #include <QDir>
 #include <QStandardPaths>
@@ -8,7 +9,7 @@
 namespace ct::camera
 {
 // BL13HB C13440-20CU at 1x1 binning. Reject any different sensor at open.
-constexpr int extent = 2048;
+constexpr int extent = orca::extent;
 constexpr int step = 4;
 constexpr int maxOffset = extent - step;
 
@@ -20,18 +21,6 @@ inline int offset(int value)
 inline int size(int value, int origin)
 {
     return std::clamp(value, step, extent - offset(origin)) / step * step;
-}
-
-// Below 3 ms, slow scan cannot honor the requested exposure. Use the
-// camera's internal master pulse to limit USB traffic in standard readout.
-inline bool needsMasterPulse(double exposureMs) { return exposureMs < 3.0; }
-inline QString readoutMode(double exposureMs)
-{
-    return needsMasterPulse(exposureMs) ? "DCAM MONO16 standard" : "DCAM MONO16 slow scan";
-}
-inline QString triggerMode(double exposureMs)
-{
-    return needsMasterPulse(exposureMs) ? "master_pulse_33334us" : "internal_timed";
 }
 
 inline QString defaultDirectory()

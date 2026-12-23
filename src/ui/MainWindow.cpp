@@ -541,6 +541,15 @@ bool directoryHasAnyEntries(const QString& path)
     return !dir.entryList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System).isEmpty();
 }
 
+void addFrameClock(QJsonObject& json, const QString& source, qint64 timestampNs, qint64 endNs)
+{
+    json["TIMING_SOURCE"] = source;
+    json["BOF_TIMESTAMP_NS"] = timestampNs; // compatibility key
+    json["EOF_TIMESTAMP_NS"] = endNs;
+    if (source == QStringLiteral("dcam_camera_timestamp"))
+        json["DEVICE_TIMESTAMP_US"] = timestampNs / 1000;
+}
+
 QJsonObject pvcamSettingsToJson(const PvcamCaptureSettings& settings)
 {
     QJsonObject obj;
@@ -548,8 +557,15 @@ QJsonObject pvcamSettingsToJson(const PvcamCaptureSettings& settings)
     obj["BACKEND"] = "DCAM";
     obj["MODEL"] = "C13440-20CU";
     obj["PIXEL_FORMAT"] = "MONO16";
-    obj["READOUT_MODE"] = camera::readoutMode(exposureMsFromSettings(settings));
-    obj["TRIGGER_MODE"] = camera::triggerMode(exposureMsFromSettings(settings));
+    const auto plan = orca::plan(exposureMsFromSettings(settings), settings.roiWidth, settings.roiHeight);
+    obj["READOUT_MODE"] = plan.readoutName();
+    obj["TRIGGER_MODE"] = plan.triggerName();
+    obj["SENSOR_MODE"] = "normal_area";
+    obj["ROW_SCAN"] = "paired_center_out";
+    obj["DEVICE_TIMESTAMP_EVENT"] = "unspecified";
+    obj["BOF_TIMESTAMP_NS_MEANING"] = "DCAM frame timestamp converted from microseconds, not a verified exposure start";
+    obj["EOF_AVAILABLE"] = false;
+    obj["TIMESTAMP_MS_MEANING"] = "host time at image copy";
 #endif
     obj["EXPOSURE_VALUE"] = settings.exposureValue;
     switch (settings.exposureUnit)
@@ -927,7 +943,7 @@ MainWindow::MainWindow(QWidget* parent)
 {
     writeStartupTrace(QStringLiteral("MainWindow ctor begin"));
 #ifdef CT_HAS_DCAM
-    setWindowTitle(QStringLiteral("XStream BL13HB | Hamamatsu ORCA-Flash4.0 V3 | Motors offline"));
+    setWindowTitle(QStringLiteral("XStream BL13HB CT16 | Hamamatsu ORCA-Flash4.0 V3 | Motors offline"));
 #else
     setWindowTitle(QStringLiteral("XStream BL13HB OFFLINE | No camera or motor connection"));
 #endif
@@ -1117,7 +1133,9 @@ MainWindow::MainWindow(QWidget* parent)
     ctTimingSourceValueLabel_ = new QLabel(QStringLiteral("-"), ctTimingPage);
     ctTimingExposureValueLabel_ = new QLabel(QStringLiteral("-"), ctTimingPage);
     ctTimingRoiValueLabel_ = new QLabel(QStringLiteral("-"), ctTimingPage);
-    ctTimingReadoutValueLabel_ = new QLabel(QStringLiteral("DCAM MONO16 slow scan"), ctTimingPage);
+    ctTimingReadoutValueLabel_ = new QLabel(QStringLiteral("-"), ctTimingPage);
+    ctTimingReadoutValueLabel_->setWordWrap(true);
+    ctTimingSourceValueLabel_->setToolTip(QStringLiteral("One timestamp per frame, in microseconds. The exposure start and end are not separately reported."));
     ctTimingSamplesValueLabel_ = new QLabel(QStringLiteral("3 warm-up + 10 measured"), ctTimingPage);
     ctTimingPeriodValueLabel_ = new QLabel(QStringLiteral("-"), ctTimingPage);
     ctTimingRateValueLabel_ = new QLabel(QStringLiteral("-"), ctTimingPage);
@@ -1150,6 +1168,7 @@ MainWindow::MainWindow(QWidget* parent)
     ctFlyForm->setContentsMargins(6, 6, 6, 6);
     ctFlyAllowedBlurSpin_ = makeSpin<QDoubleSpinBox>(ctFlyPage, 0.01, 1000.0, 0.1);
     ctFlyAllowedBlurSpin_->setDecimals(3);
+    ctFlyAllowedBlurSpin_->setToolTip(QStringLiteral("Conservative edge motion limit over the actual exposure plus the estimated rolling row span."));
     ctFlyAllowedBlurSpin_->setValue(1.0);
     ctFlyFlatMoveSpin_ = makeSpin<QDoubleSpinBox>(ctFlyPage, -500000.0, 500000.0, 100.0);
     ctFlyFlatMoveSpin_->setDecimals(4);
@@ -2258,8 +2277,9 @@ TimingProfileKey MainWindow::timingProfileKeyFromUi() const
     exposureSettings.exposureValue = settings.exposureValue;
     exposureSettings.exposureUnit = settings.exposureUnit;
     key.exposureMs = exposureMsFromSettings(exposureSettings);
-    key.readoutMode = camera::readoutMode(key.exposureMs);
-    key.triggerMode = camera::triggerMode(key.exposureMs);
+    const auto plan = orca::plan(key.exposureMs, settings.roiWidth, settings.roiHeight);
+    key.readoutMode = plan.readoutName();
+    key.triggerMode = plan.triggerName();
     key.roiX = cameraRoiXSpin_ ? cameraRoiXSpin_->value() : 0;
     key.roiY = cameraRoiYSpin_ ? cameraRoiYSpin_->value() : 0;
     key.roiWidth = cameraRoiWidthSpin_ ? cameraRoiWidthSpin_->value() : camera::extent;
@@ -2275,8 +2295,19 @@ bool MainWindow::restoreTimingProfileForCurrentUi(bool logHit)
     {
         return false;
     }
+#ifdef CT_HAS_DCAM
+    // Older profiles lack the row timing required for a rolling-shutter plan.
+    if (profile->timingSource != "dcam_camera_timestamp" || profile->bitDepth != 16
+        || profile->readoutPort != "USB3" || profile->cameraPartNumber != "C13440-20CU"
+        || profile->actualExposureMs <= 0.0 || profile->analysis.droppedFrames
+        || (profile->readout.pulseUs && !orca::validPulsePeriod(
+            qRound64(profile->analysis.fittedPeriodMs * 1e6), profile->readout.pulseUs))
+        || !profile->readout.matches(orca::plan(key.exposureMs, key.roiWidth, key.roiHeight)))
+        return false;
+#endif
     timingCalibrationSettings_ = timingCalibrationSettingsFromUi();
     timingCalibrationResult_ = {};
+    timingCalibrationResult_.readout = profile->readout;
     timingCalibrationResult_.ok = profile->analysis.valid;
     timingCalibrationResult_.message = QStringLiteral("Timing restored from cached profile.");
     timingCalibrationResult_.timingSource = profile->timingSource;
@@ -2336,6 +2367,7 @@ void MainWindow::storeTimingProfile(const PvcamTimingCalibrationResult& result)
     profile.metadataVersion = result.metadataVersion;
     profile.timingSource = result.timingSource;
     profile.actualExposureMs = result.exposureMs;
+    profile.readout = result.readout;
     profile.readoutPort = result.readoutPort;
     profile.readoutSpeed = result.readoutSpeed;
     profile.gain = result.gain;
@@ -2435,6 +2467,12 @@ void MainWindow::invalidateTimingCalibration(const QString& reason)
             .arg(cameraRoiHeightSpin_ ? cameraRoiHeightSpin_->value() : 0)
             .arg(cameraRoiXSpin_ ? cameraRoiXSpin_->value() : 0)
             .arg(cameraRoiYSpin_ ? cameraRoiYSpin_->value() : 0));
+    }
+    if (ctTimingReadoutValueLabel_ && ctTimingSourceValueLabel_)
+    {
+        ctTimingReadoutValueLabel_->setText(QStringLiteral("-"));
+        ctTimingReadoutValueLabel_->setToolTip(QString());
+        ctTimingSourceValueLabel_->setText(QStringLiteral("-"));
     }
     if (!applyingConfig_ && !timingCalibrationRunning_ && !ctRunning_
         && restoreTimingProfileForCurrentUi(true))
@@ -2541,7 +2579,8 @@ void MainWindow::handleTimingCalibrationResult(const PvcamTimingCalibrationResul
     {
         ctTimingSourceValueLabel_->setText(result.timingSource == QStringLiteral("embedded_hardware_metadata")
             ? QStringLiteral("Embedded hardware metadata v%1").arg(result.metadataVersion)
-            : QStringLiteral("DCAM camera timestamp"));
+            : (result.timingSource == QStringLiteral("dcam_camera_timestamp")
+                ? QStringLiteral("DCAM camera timestamp") : QStringLiteral("-")));
     }
     if (ctTimingExposureValueLabel_)
     {
@@ -2554,7 +2593,17 @@ void MainWindow::handleTimingCalibrationResult(const PvcamTimingCalibrationResul
     }
     if (ctTimingReadoutValueLabel_)
     {
-        ctTimingReadoutValueLabel_->setText(result.readoutMode);
+        const auto& timing = result.readout;
+        const double span = timing.estimatedRowSpanMs(result.roiY, result.roiHeight);
+        ctTimingReadoutValueLabel_->setText(timing.lineUs > 0.0
+            ? QStringLiteral("%1 | rows ~%2 ms").arg(result.readoutMode).arg(span, 0, 'f', 3)
+            : result.readoutMode);
+        ctTimingReadoutValueLabel_->setToolTip(timing.lineUs > 0.0
+            ? QStringLiteral("Line interval %1 us. Estimated first-to-last row delay %2 ms. %3")
+                .arg(timing.lineUs, 0, 'f', 4).arg(span, 0, 'f', 4)
+                .arg(timing.pulseUs ? QStringLiteral("Master pulse %1 us.").arg(timing.pulseUs)
+                                    : QStringLiteral("Internal timing."))
+            : QString());
     }
     if (ctTimingSamplesValueLabel_)
     {
@@ -2782,6 +2831,8 @@ void MainWindow::updateCtFlyDerivedParams()
     double leadAngleDeg = kCtFlyLeadMarginDeg;
     double firstKeepDelayS = 0.0;
     double estimatedBlurPx = 0.0;
+    double rowSpanMs = 0.0;
+    double actualExposureMs = exposureMs;
     const bool timingReady = timingCalibrationValid_ && timingCalibrationMatchesCurrentUi();
     if (!timingReady)
     {
@@ -2789,8 +2840,12 @@ void MainWindow::updateCtFlyDerivedParams()
     }
     else
     {
+        const auto& calibration = timingCalibrationResult_;
+        if (calibration.exposureMs > 0) actualExposureMs = calibration.exposureMs;
+        if (calibration.readout.lineUs > 0)
+            rowSpanMs = calibration.readout.estimatedRowSpanMs(calibration.roiY, calibration.roiHeight);
         plan = makeFlyTimingPlan(totalAngleDeg, projectionCount, allowedBlurPx, radiusPx,
-            exposureMs, timingCalibrationResult_.analysis.fittedPeriodMs);
+            actualExposureMs, calibration.analysis.fittedPeriodMs, rowSpanMs);
         if (!plan.valid)
         {
             problems.append(plan.error);
@@ -2818,7 +2873,7 @@ void MainWindow::updateCtFlyDerivedParams()
         firstKeepDelayS = rAccelTimeS
             + std::max(0.0, leadAngleDeg - accelDistanceDeg) / std::max(1e-9, plan.flySpeedDegPerSec);
         const double radToDeg = 180.0 / std::acos(-1.0);
-        estimatedBlurPx = std::tan((plan.flySpeedDegPerSec * exposureMs / 1000.0) / radToDeg) * radiusPx;
+        estimatedBlurPx = std::tan((plan.flySpeedDegPerSec * (actualExposureMs + rowSpanMs) / 1000.0) / radToDeg) * radiusPx;
         if (rIt != motorAxes_.constEnd() && rIt->speedSpin && plan.flySpeedDegPerSec > rIt->speedSpin->value())
         {
             problems.append(QStringLiteral("Derived speed exceeds current R Top Speed/s (%1 deg/s).")
@@ -2855,11 +2910,15 @@ void MainWindow::updateCtFlyDerivedParams()
     {
         if (problems.isEmpty() && plan.valid)
         {
-            ctFlyValidationLabel_->setText(QStringLiteral("OK: raw %1 ms, stride %2, blur %3 px, first keep delay %4 s.")
+            ctFlyValidationLabel_->setText(QStringLiteral("Plan: raw %1 ms, stride %2, edge motion %3 px, first keep delay %4 s. "
+                "Exposure %5 ms + rows ~%6 ms. Estimated row skew %7 deg.")
                 .arg(timingCalibrationResult_.analysis.fittedPeriodMs, 0, 'f', 6)
                 .arg(plan.rawFrameStride)
                 .arg(estimatedBlurPx, 0, 'f', 3)
-                .arg(firstKeepDelayS, 0, 'f', 3));
+                .arg(firstKeepDelayS, 0, 'f', 3)
+                .arg(actualExposureMs, 0, 'f', 4)
+                .arg(rowSpanMs, 0, 'f', 3)
+                .arg(plan.flySpeedDegPerSec * rowSpanMs / 1000.0, 0, 'f', 5));
             ctFlyValidationLabel_->setStyleSheet(QStringLiteral("color:#1b7f3a;"));
         }
         else
@@ -4370,6 +4429,8 @@ void MainWindow::startCtAcquisition()
         ctSettings_.rawFrameRateFps = timingCalibrationResult_.analysis.rawFrameRateFps;
         ctSettings_.rawFrameStride = requestedFlyMode ? ctFlyRawFrameStride_ : ctTimeSeriesRawFrameStride_;
         ctSettings_.timingSource = timingCalibrationResult_.timingSource;
+        ctSettings_.camera.calibratedReadout = timingCalibrationResult_.readout;
+        ctSettings_.camera.calibratedExposureMs = timingCalibrationResult_.exposureMs;
     }
     ctSettings_.autoCor = !requestedTimeSeriesMode;
     if (ctSettings_.mode == CtAcquisitionMode::FlyScan)
@@ -6053,9 +6114,7 @@ void MainWindow::enqueueCtFrame(const CameraFrame& frame)
         QJsonObject corFrame;
         corFrame["RAW_FRAME_INDEX"] = static_cast<double>(frame.frameIndex);
         corFrame["DEVICE_FRAME_NUMBER"] = static_cast<double>(frame.deviceFrameNumber);
-        corFrame["BOF_TIMESTAMP_NS"] = frame.bofTimestampNs;
-        corFrame["EOF_TIMESTAMP_NS"] = frame.eofTimestampNs;
-        corFrame["TIMING_SOURCE"] = frame.timingSource;
+        addFrameClock(corFrame, frame.timingSource, frame.bofTimestampNs, frame.eofTimestampNs);
         corFrame["FRAME_INDEX"] = frame.logicalIndex;
         corFrame["LOGICAL_INDEX"] = frame.logicalIndex;
         corFrame["ELAPSED_MS"] = frame.elapsedMs;
@@ -6109,9 +6168,7 @@ void MainWindow::enqueueCtFrame(const CameraFrame& frame)
         QJsonObject flyFrame;
         flyFrame["RAW_FRAME_INDEX"] = static_cast<double>(frame.frameIndex);
         flyFrame["DEVICE_FRAME_NUMBER"] = static_cast<double>(frame.deviceFrameNumber);
-        flyFrame["BOF_TIMESTAMP_NS"] = frame.bofTimestampNs;
-        flyFrame["EOF_TIMESTAMP_NS"] = frame.eofTimestampNs;
-        flyFrame["TIMING_SOURCE"] = frame.timingSource;
+        addFrameClock(flyFrame, frame.timingSource, frame.bofTimestampNs, frame.eofTimestampNs);
         flyFrame["FRAME_INDEX"] = frame.logicalIndex >= 0 ? static_cast<double>(frame.logicalIndex) : static_cast<double>(logicalIndex);
         flyFrame["LOGICAL_INDEX"] = logicalIndex;
         flyFrame["ELAPSED_MS"] = frame.elapsedMs;
@@ -6140,9 +6197,7 @@ void MainWindow::enqueueCtFrame(const CameraFrame& frame)
         QJsonObject frameObj;
         frameObj["RAW_FRAME_INDEX"] = static_cast<double>(frame.frameIndex);
         frameObj["DEVICE_FRAME_NUMBER"] = static_cast<double>(frame.deviceFrameNumber);
-        frameObj["BOF_TIMESTAMP_NS"] = frame.bofTimestampNs;
-        frameObj["EOF_TIMESTAMP_NS"] = frame.eofTimestampNs;
-        frameObj["TIMING_SOURCE"] = frame.timingSource;
+        addFrameClock(frameObj, frame.timingSource, frame.bofTimestampNs, frame.eofTimestampNs);
         frameObj["FRAME_INDEX"] = frame.logicalIndex >= 0 ? static_cast<double>(frame.logicalIndex) : static_cast<double>(logicalIndex);
         frameObj["LOGICAL_INDEX"] = logicalIndex;
         frameObj["ELAPSED_MS"] = frame.elapsedMs;
@@ -6226,9 +6281,7 @@ void MainWindow::handleContinuousFrameBatch(const QVector<ContinuousFrameMetadat
             QJsonObject corFrame;
             corFrame["RAW_FRAME_INDEX"] = static_cast<double>(metadata.rawFrameIndex);
             corFrame["DEVICE_FRAME_NUMBER"] = static_cast<double>(metadata.deviceFrameNumber);
-            corFrame["BOF_TIMESTAMP_NS"] = metadata.bofTimestampNs;
-            corFrame["EOF_TIMESTAMP_NS"] = metadata.eofTimestampNs;
-            corFrame["TIMING_SOURCE"] = metadata.timingSource;
+            addFrameClock(corFrame, metadata.timingSource, metadata.bofTimestampNs, metadata.eofTimestampNs);
             corFrame["FRAME_INDEX"] = metadata.logicalIndex;
             corFrame["LOGICAL_INDEX"] = metadata.logicalIndex;
             corFrame["ELAPSED_MS"] = metadata.elapsedMs;
@@ -6249,9 +6302,7 @@ void MainWindow::handleContinuousFrameBatch(const QVector<ContinuousFrameMetadat
             QJsonObject flyFrame;
             flyFrame["RAW_FRAME_INDEX"] = static_cast<double>(metadata.rawFrameIndex);
             flyFrame["DEVICE_FRAME_NUMBER"] = static_cast<double>(metadata.deviceFrameNumber);
-            flyFrame["BOF_TIMESTAMP_NS"] = metadata.bofTimestampNs;
-            flyFrame["EOF_TIMESTAMP_NS"] = metadata.eofTimestampNs;
-            flyFrame["TIMING_SOURCE"] = metadata.timingSource;
+            addFrameClock(flyFrame, metadata.timingSource, metadata.bofTimestampNs, metadata.eofTimestampNs);
             flyFrame["FRAME_INDEX"] = metadata.logicalIndex;
             flyFrame["LOGICAL_INDEX"] = logicalIndex;
             flyFrame["ELAPSED_MS"] = metadata.elapsedMs;
@@ -6266,9 +6317,7 @@ void MainWindow::handleContinuousFrameBatch(const QVector<ContinuousFrameMetadat
             QJsonObject frameObj;
             frameObj["RAW_FRAME_INDEX"] = static_cast<double>(metadata.rawFrameIndex);
             frameObj["DEVICE_FRAME_NUMBER"] = static_cast<double>(metadata.deviceFrameNumber);
-            frameObj["BOF_TIMESTAMP_NS"] = metadata.bofTimestampNs;
-            frameObj["EOF_TIMESTAMP_NS"] = metadata.eofTimestampNs;
-            frameObj["TIMING_SOURCE"] = metadata.timingSource;
+            addFrameClock(frameObj, metadata.timingSource, metadata.bofTimestampNs, metadata.eofTimestampNs);
             frameObj["FRAME_INDEX"] = metadata.logicalIndex;
             frameObj["LOGICAL_INDEX"] = metadata.logicalIndex;
             frameObj["ELAPSED_MS"] = metadata.elapsedMs;
@@ -6592,6 +6641,18 @@ void MainWindow::writeCtManifest(bool completed, const QString& errorMessage)
         calibration["STATUS"] = timingCalibrationResult_.ok ? QStringLiteral("ready") : QStringLiteral("invalid");
         calibration["SOURCE"] = timingCalibrationResult_.timingSource;
         calibration["ACTUAL_EXPOSURE_MS"] = timingCalibrationResult_.exposureMs;
+        const auto& readout = timingCalibrationResult_.readout;
+        if (readout.lineUs > 0.0)
+        {
+            const double spanMs = readout.estimatedRowSpanMs(ctSettings_.camera.roiY, ctSettings_.camera.roiHeight);
+            calibration["ORCA_READOUT"] = readout.toJson();
+            calibration["ESTIMATED_ROW_SPAN_MS"] = spanMs;
+            if (ctSettings_.mode == CtAcquisitionMode::FlyScan)
+            {
+                calibration["FLY_MOTION_WINDOW_MS"] = timingCalibrationResult_.exposureMs + spanMs;
+                calibration["ESTIMATED_ROW_SKEW_DEG"] = ctSettings_.flySpeedDegPerSec * spanMs / 1000.0;
+            }
+        }
         calibration["METADATA_VERSION"] = timingCalibrationResult_.metadataVersion;
         calibration["SAMPLE_COUNT"] = timingCalibrationResult_.analysis.sampleCount;
         calibration["FIRST_DEVICE_FRAME"] = static_cast<double>(timingCalibrationResult_.analysis.firstFrameNumber);

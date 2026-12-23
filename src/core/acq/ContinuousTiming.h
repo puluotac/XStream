@@ -149,7 +149,7 @@ struct TimeSeriesTimingPlan
 TimingAnalysis analyzeTimingSamples(const QVector<TimingSample>& samples);
 
 FlyTimingPlan makeFlyTimingPlan(double totalAngleDeg, int projectionCount, double allowedBlurPx,
-    double roiRadiusPx, double exposureMs, double rawFramePeriodMs);
+    double roiRadiusPx, double exposureMs, double rawFramePeriodMs, double rowSpanMs = 0.0);
 
 TimeSeriesTimingPlan makeTimeSeriesTimingPlan(int rawFrameStride, double rawFramePeriodMs);
 

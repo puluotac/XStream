@@ -104,6 +104,14 @@ public:
         check(dcamdev_getstring(handle_, &model), "read camera model");
         if (QString::fromLatin1(text).trimmed() != "C13440-20CU")
             fail("Unexpected camera model. BL13HB requires C13440-20CU.");
+        DCAMDEV_STRING bus{};
+        bus.size = sizeof(bus);
+        bus.iString = DCAM_IDSTR_BUS;
+        bus.text = text;
+        bus.textbytes = sizeof(text);
+        check(dcamdev_getstring(handle_, &bus), "read camera bus");
+        if (!QString::fromLatin1(text).trimmed().startsWith("USB3", Qt::CaseInsensitive))
+            fail("BL13HB CT16 requires the validated USB3 path. Camera Link needs its own timing profile.");
     }
 
     void configure(const PvcamCaptureSettings& s, int buffers)
@@ -113,17 +121,17 @@ public:
             || s.roiHeight != camera::size(s.roiHeight, s.roiY))
             fail("Invalid ORCA ROI. Use Apply ROI for 4-pixel alignment inside 2048 x 2048.");
         set(DCAM_IDPROP_TRIGGERSOURCE, DCAMPROP_TRIGGERSOURCE__INTERNAL, "internal trigger");
-        // The installed USB3 path loses camera stamps at full-speed 40 fps,
-        // even in a standalone zero-copy reader. Slow scan preserves the
-        // requested exposure and delivers a stable ~30 fps at full field.
-        const bool pulse = camera::needsMasterPulse(seconds(s) * 1000.0);
-        set(DCAM_IDPROP_READOUTSPEED, pulse ? 2 : 1, "readout speed");
-        if (pulse) {
+        set(DCAM_IDPROP_SENSORMODE, DCAMPROP_SENSORMODE__AREA, "normal area");
+        set(DCAM_IDPROP_TRIGGER_MODE, DCAMPROP_TRIGGER_MODE__NORMAL, "normal trigger");
+        plan = orca::plan(seconds(s) * 1000.0, s.roiWidth, s.roiHeight);
+        readout = {};
+        set(DCAM_IDPROP_READOUTSPEED, plan.standard ? 2 : 1, "readout speed");
+        if (plan.pulse) {
             set(DCAM_IDPROP_TRIGGERSOURCE, DCAMPROP_TRIGGERSOURCE__MASTERPULSE, "master pulse");
             set(DCAM_IDPROP_MASTERPULSE_MODE, DCAMPROP_MASTERPULSE_MODE__CONTINUOUS, "continuous pulse");
-            double period = 0.033334;
-            check(dcamprop_setgetvalue(handle_, DCAM_IDPROP_MASTERPULSE_INTERVAL, &period), "pulse interval");
-            if (std::abs(period - 0.033334) > 1e-7) fail("Unexpected DCAM pulse interval.");
+            set(DCAM_IDPROP_TRIGGERACTIVE, DCAMPROP_TRIGGERACTIVE__EDGE, "edge trigger");
+            set(DCAM_IDPROP_TRIGGER_GLOBALEXPOSURE, DCAMPROP_TRIGGER_GLOBALEXPOSURE__DELAYED, "rolling exposure");
+            set(DCAM_IDPROP_TRIGGERDELAY, 0, "trigger delay");
         }
         set(DCAM_IDPROP_BINNING, 1, "1x1 binning");
         set(DCAM_IDPROP_SUBARRAYMODE, DCAMPROP_MODE__OFF, "reset subarray");
@@ -157,7 +165,29 @@ public:
             fail(QStringLiteral("Exposure too short for this ROI. Minimum %1 us.").arg(attr.valuemin * 1e6, 0, 'f', 1));
         exposure = std::clamp(exposure, attr.valuemin, attr.valuemax);
         check(dcamprop_setgetvalue(handle_, DCAM_IDPROP_EXPOSURETIME, &exposure), "set exposure");
+        if (plan.pulse) {
+            const int us = orca::pulseIntervalUs(get(DCAM_IDPROP_TIMING_MINTRIGGERINTERVAL));
+            if (us == 0) fail("DCAM reported an invalid minimum trigger interval.");
+            double period = us / 1e6;
+            check(dcamprop_setgetvalue(handle_, DCAM_IDPROP_MASTERPULSE_INTERVAL, &period), "pulse interval");
+            const double actualUs = get(DCAM_IDPROP_MASTERPULSE_INTERVAL) * 1e6;
+            if (!std::isfinite(actualUs) || std::abs(actualUs - us) > 0.1)
+                fail("DCAM did not accept the calculated master pulse interval.");
+            readout.pulseUs = us;
+        }
         exposureMs = get(DCAM_IDPROP_EXPOSURETIME) * 1000.0;
+        readout.lineUs = get(DCAM_IDPROP_INTERNAL_LINEINTERVAL) * 1e6;
+        readout.readoutMs = get(DCAM_IDPROP_TIMING_READOUTTIME) * 1e3;
+        readout.minTriggerMs = get(DCAM_IDPROP_TIMING_MINTRIGGERINTERVAL) * 1e3;
+        if (!readout.matches(plan) || get(DCAM_IDPROP_TIMING_EXPOSURE) != DCAMPROP_TIMING_EXPOSURE__ROLLING
+            || get(DCAM_IDPROP_TRIGGERSOURCE) != (plan.pulse ? DCAMPROP_TRIGGERSOURCE__MASTERPULSE
+                                                           : DCAMPROP_TRIGGERSOURCE__INTERNAL))
+            fail("Unexpected DCAM readout or trigger timing. Check normal area mode.");
+        if (s.calibratedExposureMs > 0.0 && (std::abs(s.calibratedExposureMs - exposureMs) > 0.00001
+            || s.calibratedReadout.pulseUs != readout.pulseUs
+            || std::abs(s.calibratedReadout.lineUs - readout.lineUs) > 0.00001
+            || std::abs(s.calibratedReadout.readoutMs - readout.readoutMs) > 0.00001))
+            fail("ORCA exposure or row timing changed. Run Calibrate Timing again.");
         nativeTiming = get(DCAM_IDPROP_TIMESTAMP_PRODUCER) == DCAMPROP_TIMESTAMP_PRODUCER__IMAGINGDEVICE
             && get(DCAM_IDPROP_FRAMESTAMP_PRODUCER) == DCAMPROP_FRAMESTAMP_PRODUCER__IMAGINGDEVICE;
         readoutSpeed = int(get(DCAM_IDPROP_READOUTSPEED));
@@ -187,8 +217,25 @@ public:
 
     QString description() const
     {
-        return QStringLiteral("ORCA %1x%2 | 16-bit | %3 ms")
-            .arg(width).arg(height).arg(exposureMs, 0, 'f', 4);
+        return QStringLiteral("ORCA %1x%2 | 16-bit | %3 ms | %4")
+            .arg(width).arg(height).arg(exposureMs, 0, 'f', 4)
+            .arg(plan.standard ? QStringLiteral("Standard") : QStringLiteral("Slow"));
+    }
+
+    QString timingDescription(int y) const
+    {
+        return QStringLiteral("Line %1 us, estimated row span %2 ms, %3.")
+            .arg(readout.lineUs, 0, 'f', 4)
+            .arg(readout.estimatedRowSpanMs(y, height), 0, 'f', 4)
+            .arg(plan.pulse ? QStringLiteral("master pulse %1 us").arg(readout.pulseUs)
+                            : QStringLiteral("internal timing"));
+    }
+
+    void checkPulse(qint64 deltaNs) const
+    {
+        if (plan.pulse && !orca::validPulsePeriod(deltaNs, readout.pulseUs))
+            fail(QStringLiteral("ORCA pulse mismatch: expected %1 us, observed %2 us. Check trigger interval.")
+                .arg(readout.pulseUs).arg(deltaNs / 1000.0, 0, 'f', 3));
     }
 
     void start(bool single)
@@ -277,6 +324,8 @@ public:
         return frame;
     }
 
+    orca::Plan plan;
+    orca::Readout readout;
     int width = 0, height = 0, ring = 0, unread = 0, peak = 0, readoutSpeed = 0;
     double exposureMs = 0;
     bool nativeTiming = false;
@@ -373,7 +422,7 @@ void PvcamCameraWorker::startCapture(const PvcamCaptureSettings& s)
         auto& session = *device;
         const bool single = !s.previewOnly && s.frameCount == 1;
         session.configure(s, single ? 1 : liveRing);
-        emit logMessage("DCAM C13440-20CU: " + session.description());
+        emit logMessage("DCAM C13440-20CU: " + session.description() + ". " + session.timingDescription(s.roiY));
         if (!stopRequested_.load()) {
             session.start(single);
             emit cameraStateChanged((s.previewOnly ? "Live | " : "Snap | ") + session.description());
@@ -485,10 +534,11 @@ void PvcamCameraWorker::calibrateContinuousTiming(const PvcamTimingCalibrationSe
         result.roiWidth = session.width;
         result.roiHeight = session.height;
         result.bitDepth = 16;
-        result.readoutMode = camera::readoutMode(seconds(capture) * 1000.0);
+        result.readout = session.readout;
+        result.readoutMode = session.plan.readoutName();
         result.readoutPort = "USB3";
         result.readoutSpeed = QString::number(session.readoutSpeed);
-        result.triggerMode = camera::triggerMode(seconds(capture) * 1000.0);
+        result.triggerMode = session.plan.triggerName();
         QVector<TimingSample> samples;
         const int warmup = std::max(0, s.warmupFrames);
         const int n = std::max(3, s.sampleFrames);
@@ -496,7 +546,10 @@ void PvcamCameraWorker::calibrateContinuousTiming(const PvcamTimingCalibrationSe
         for (int i = 0; i < warmup + n; ++i) {
             if (!session.next(stopRequested_, false)) fail("Calibration stopped.");
             const auto frame = session.copy(i);
-            if (i >= warmup) samples.append({frame.deviceFrameNumber, frame.bofTimestampNs, 0});
+            if (i >= warmup) {
+                if (!samples.isEmpty()) session.checkPulse(frame.bofTimestampNs - samples.last().timestampNs);
+                samples.append({frame.deviceFrameNumber, frame.bofTimestampNs, 0});
+            }
         }
         session.stop();
         result.analysis = analyzeTimingSamples(samples);
@@ -505,7 +558,7 @@ void PvcamCameraWorker::calibrateContinuousTiming(const PvcamTimingCalibrationSe
         result.ok = true;
         result.message = QStringLiteral("DCAM: %1 camera timestamps, %2 ms/frame, %3 fps")
             .arg(n).arg(result.analysis.fittedPeriodMs, 0, 'f', 6)
-            .arg(result.analysis.rawFrameRateFps, 0, 'f', 3);
+            .arg(result.analysis.rawFrameRateFps, 0, 'f', 3) + ". " + session.timingDescription(s.roiY);
     } catch (const std::exception& e) {
         result.message = QString::fromUtf8(e.what());
     }
@@ -549,7 +602,7 @@ void PvcamCameraWorker::startContinuousCapture(const PvcamCaptureSettings& s)
         emit cameraStateChanged("Continuous | " + session.description());
         emit continuousIntervalStrategyResolved("device_frame_stride", "DCAM frame stamp");
         emit continuousCaptureStarted(true, "ORCA sequence started.");
-        qint64 firstStamp = -1, firstTime = 0;
+        qint64 firstStamp = -1, firstTime = 0, previousTime = 0;
         const qint64 delayNs = qRound64(s.firstKeepDelayMs * 1e6);
         while (kept < s.frameCount && session.next(stopRequested_, false)) {
             if (s.rawFrameLimit > 0 && raw >= s.rawFrameLimit) fail("Raw frame limit reached.");
@@ -563,6 +616,8 @@ void PvcamCameraWorker::startContinuousCapture(const PvcamCaptureSettings& s)
                     .arg(int(observation)).arg(raw).arg(stamp).arg(stats.previousDeviceFrame)
                     .arg(ns).arg(session.unread));
             }
+            if (raw > 0) session.checkPulse(ns - previousTime);
+            previousTime = ns;
             ++raw;
             if (firstStamp < 0 && (!s.waitForFrameGate || continuousGateArmed_.load())) {
                 const auto gate = s.waitForFrameGate ? continuousGateArmSteadyNs_.load() : startedNs;

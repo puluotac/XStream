@@ -4,6 +4,7 @@
 
 #include <QCoreApplication>
 #include <QTemporaryDir>
+#include <cmath>
 #include <QDebug>
 #include <stdexcept>
 using namespace ct;
@@ -116,6 +117,11 @@ int main(int argc, char** argv)
             [&](const PvcamTimingCalibrationResult& r) { timing = r; qInfo().noquote() << r.message; });
         worker.calibrateContinuousTiming({});
         require(timing.ok && timing.analysis.valid && !timing.analysis.droppedFrames, "Calibration failed");
+        require(timing.readout.pulseUs == 33334 && timing.readoutSpeed == "2"
+            && std::abs(timing.readout.estimatedRowSpanMs(0, 2048) - 9.96848) < 0.01,
+            "Expected standard scan, 30 Hz pacing and short row span");
+        s.calibratedReadout = timing.readout;
+        s.calibratedExposureMs = timing.exposureMs;
         TestSink sink;
         worker.setContinuousFrameSink(&sink);
         s.rawFrameStride = 2;
@@ -124,8 +130,25 @@ int main(int argc, char** argv)
         worker.startContinuousCapture(s);
         worker.setContinuousFrameSink(nullptr);
         require(ok && sink.complete && sink.received == 48, "Continuous stride failed");
+        auto stale = s;
+        stale.calibratedReadout.pulseUs = 0;
+        stale.frameCount = 1;
+        worker.startContinuousCapture(stale);
+        require(!ok, "Mismatched timing profile was accepted");
+        PvcamTimingCalibrationSettings calibration;
+        calibration.exposureValue = 24;
+        worker.calibrateContinuousTiming(calibration);
+        require(timing.ok && timing.readout.pulseUs > 33334
+            && timing.readout.pulseUs >= timing.readout.minTriggerMs * 1000
+            && std::abs(timing.analysis.fittedPeriodMs * 1000 - timing.readout.pulseUs) < 50,
+            "Adaptive edge trigger period failed");
+        calibration.exposureValue = 35;
+        worker.calibrateContinuousTiming(calibration);
+        require(timing.ok && timing.readout.pulseUs == 0 && timing.readoutSpeed == "2"
+            && std::abs(timing.analysis.fittedPeriodMs - timing.exposureMs) < 0.05,
+            "Long exposure free-run failed");
         worker.shutdown();
-        qInfo() << "PASS: live, stop, ROI, TIFF equality, invalid ROI recovery, prepared, timing and 2D stride";
+        qInfo() << "PASS: live, stop, ROI, TIFF equality, invalid ROI recovery, prepared, timing, 2D stride, stale profile, adaptive pulse and long exposure";
         return 0;
     } catch (const std::exception& e) {
         qCritical() << e.what();

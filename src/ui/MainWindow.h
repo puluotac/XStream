@@ -56,7 +56,7 @@ public:
     explicit MainWindow(QWidget* parent = nullptr);
     ~MainWindow() override;
 #ifdef CT_HAS_DCAM
-    void runDcamUiSmoke(const QString& path);
+    void runDcamUiSmoke(const QString& path, bool longTest);
 #endif
     void runProjectionPreviewSmoke();
     void runMosaicAcquisitionSmoke();

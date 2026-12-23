@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/acq/ContinuousTiming.h"
+#include "core/acq/OrcaReadout.h"
 
 #include <QVector>
 #include <QString>
@@ -11,8 +12,8 @@ namespace ct
 struct TimingProfileKey
 {
     QString cameraIdentity = QStringLiteral("Hamamatsu C13440-20CU/DCAM");
-    QString readoutMode = QStringLiteral("DCAM MONO16 slow scan");
-    QString triggerMode = QStringLiteral("internal_timed");
+    QString readoutMode = QStringLiteral("DCAM MONO16 standard");
+    QString triggerMode = QStringLiteral("master_pulse_adaptive_30_v1");
     int binningX = 1;
     int binningY = 1;
     double exposureMs = 0.0;
@@ -34,6 +35,7 @@ struct TimingProfile
     int metadataVersion = 0;
     QString timingSource;
     double actualExposureMs = 0.0;
+    orca::Readout readout;
     QString readoutPort;
     QString readoutSpeed;
     QString gain;

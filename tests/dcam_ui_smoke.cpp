@@ -13,12 +13,15 @@
 #include <QTabWidget>
 #include <QTextEdit>
 #include <QTimer>
+#include <cmath>
 
 namespace ct
 {
-void MainWindow::runDcamUiSmoke(const QString& path)
+void MainWindow::runDcamUiSmoke(const QString& path, bool longTest)
 {
     const QDir out(path);
+    const int count = longTest ? 1080 : 12;
+    const int stride = longTest ? 1 : 2;
     cameraSaveDirEdit_->setText(out.path());
     cameraSnapPrefixEdit_->setText("orca_");
     cameraSnapIndexSpin_->setValue(0);
@@ -27,7 +30,7 @@ void MainWindow::runDcamUiSmoke(const QString& path)
     cameraExposureSpin_->setValue(10);
     cameraResetRoiButton_->click();
     auto* timer = new QTimer(this);
-    connect(timer, &QTimer::timeout, this, [this, timer, out, phase = 0, ticks = 0]() mutable {
+    connect(timer, &QTimer::timeout, this, [this, timer, out, count, stride, phase = 0, ticks = 0]() mutable {
         auto finish = [&](int result, const QString& text) {
             timer->stop();
             QFile report(out.filePath("ui-result.txt"));
@@ -46,7 +49,7 @@ void MainWindow::runDcamUiSmoke(const QString& path)
             const auto pixels = readImageFile(out.filePath(name));
             return pixels.type() == CV_16UC1 && pixels.cols == w && pixels.rows == h;
         };
-        if (++ticks > 450 || cameraStateLabel_->text().startsWith("Error")) {
+        if (++ticks > (phase == 9 ? 2500 : 450) || cameraStateLabel_->text().startsWith("Error")) {
             finish(21, "Timeout or DCAM failure");
             return;
         }
@@ -98,10 +101,23 @@ void MainWindow::runDcamUiSmoke(const QString& path)
             case 8:
                 if (timingCalibrationRunning_) return;
                 if (!timingCalibrationValid_) return finish(26, "Timing calibration");
+                if (timingCalibrationResult_.readout.pulseUs != 33334 ||
+                    std::abs(timingCalibrationResult_.readout.estimatedRowSpanMs(0, 2048) - 9.9685) > 0.01)
+                    return finish(31, "Unexpected ORCA line timing");
+                if (!grab().save(out.filePath("timing.png"))) return finish(32, "Timing screenshot failed");
+                // Exercise the calibrated Fly calculation only; never start motion.
+                ctModeTabs_->setCurrentIndex(2);
+                ctProjectionNumSpin_->setValue(1080);
+                ctFlyAllowedBlurSpin_->setValue(1.0);
+                updateCtFlyDerivedParams();
+                if (ctModeTabs_->currentIndex() != 2 || ctFlyRawFrameStride_ != 2
+                    || std::abs(ctFlyDerivedSpeedDegPerSec_ - 2.5) > 0.01)
+                    return finish(33, "Unexpected rolling-shutter Fly plan");
+                if (!grab().save(out.filePath("fly-plan.png"))) return finish(34, "Fly screenshot failed");
                 ctModeTabs_->setCurrentIndex(3);
                 ctSavePathEdit_->setText(out.filePath("series"));
-                ctProjectionNumSpin_->setValue(12);
-                ctTimeSeriesRawFrameStrideSpin_->setValue(2);
+                ctProjectionNumSpin_->setValue(count);
+                ctTimeSeriesRawFrameStrideSpin_->setValue(stride);
                 if (ctModeTabs_->currentIndex() != 3 || !ctStartButton_->isEnabled())
                     return finish(27, "2D not available");
                 ctStartButton_->click();
@@ -109,8 +125,18 @@ void MainWindow::runDcamUiSmoke(const QString& path)
             case 9: {
                 if (ctRunning_) return;
                 const auto files = QDir(out.filePath("series")).entryList({"Frame_*.tif"}, QDir::Files);
-                if (files.size() != 12 || ctTimeSeriesFrames_.size() != 12 || ctContinuousDeviceDroppedFrames_ != 0)
+                if (files.size() != count || ctTimeSeriesFrames_.size() != count || ctContinuousDeviceDroppedFrames_ != 0
+                    || ctContinuousRawFrames_ != (count - 1) * stride + 1)
                     return finish(28, "2D writer or metadata");
+                qint64 previous = -1;
+                for (const auto& frame : ctTimeSeriesFrames_) {
+                    const qint64 us = frame.value("DEVICE_TIMESTAMP_US").toInteger();
+                    if (us <= previous || frame.value("BOF_TIMESTAMP_NS").toInteger() != us * 1000
+                        || frame.value("EOF_TIMESTAMP_NS").toInteger() != 0
+                        || (previous >= 0 && std::abs(us - previous - 33334LL * stride) > 100))
+                        return finish(35, "Unexpected ORCA device timestamp");
+                    previous = us;
+                }
                 for (const auto& file : files)
                     if (!verifyTiff("series/" + file, 2048, 2048)) return finish(29, "Invalid 2D TIFF");
                 cameraLiveButton_->click();
@@ -127,7 +153,7 @@ void MainWindow::runDcamUiSmoke(const QString& path)
             case 12:
                 if (!live(2048, 2048) || !cameraStateLabel_->text().contains("| 10.00")) return;
                 // Exit with live streaming to exercise the window shutdown path.
-                return finish(0, "PASS Live, Snap, ROI, exposure, reset, close, single, timing, 2D, reopen");
+                return finish(0, "PASS Live, Snap, ROI, exposure, reset, close, single, timing, Fly plan only, 2D, timestamps, reopen");
             }
         } catch (const std::exception& e) {
             return finish(30, QString::fromUtf8(e.what()));

@@ -39,7 +39,8 @@ int main(int argc, char* argv[])
 #ifdef CT_HAS_DCAM
     // Only an explicit test invocation with a fresh output directory may
     // open the camera automatically. Normal launch and CTest stay passive.
-    const bool dcamTest = argc == 3 && app.arguments().at(1) == "--dcam-ui-test";
+    const bool longTest = argc == 3 && app.arguments().at(1) == "--dcam-ui-test-1080";
+    const bool dcamTest = longTest || (argc == 3 && app.arguments().at(1) == "--dcam-ui-test");
     if (dcamTest) {
         const auto dest = app.arguments().at(2);
         if (!QDir::isAbsolutePath(dest) || QFile::exists(dest) || !QDir().mkpath(dest)) return 20;
@@ -56,7 +57,7 @@ int main(int argc, char* argv[])
     window->show();
 #ifdef CT_HAS_DCAM
     if (dcamTest)
-        window->runDcamUiSmoke(app.arguments().at(2));
+        window->runDcamUiSmoke(app.arguments().at(2), longTest);
     else
 #endif
     if (qEnvironmentVariableIsSet("CT_UI_SMOKE"))

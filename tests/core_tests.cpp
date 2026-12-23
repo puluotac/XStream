@@ -184,6 +184,44 @@ int main()
         return 49;
     }
 
+    // Full-field BL13HB should keep a fast rolling scan while separately
+    // pacing USB. A true 10 ms exposure still spans ~20 ms across the image.
+    const auto full = ct::orca::plan(10.0, 2048, 2048);
+    const auto crop = ct::orca::plan(10.0, 640, 480);
+    const auto shortCrop = ct::orca::plan(1.0, 640, 480);
+    const auto longFull = ct::orca::plan(33.334, 2048, 2048);
+    const ct::orca::Readout readout { 9.744361, 23.893173, 25.043008, 33334 };
+    const auto rowSpan = readout.estimatedRowSpanMs(0, 2048);
+    if (!full.standard || !full.pulse || crop.standard || crop.pulse || !shortCrop.pulse
+        || !longFull.standard || longFull.pulse || !readout.matches(full)
+        || readout.matches(crop) || readout.matches(longFull)
+        || ct::orca::pulseIntervalUs(0.025043008) != 33334
+        || ct::orca::pulseIntervalUs(0.034124752) != 34225
+        || ct::orca::pulseIntervalUs(10.0) != 0
+        || ct::orca::pulseIntervalUs(std::numeric_limits<double>::quiet_NaN()) != 0
+        || ct::orca::rowIntervals(0, 2048) != 1023 || ct::orca::rowIntervals(1020, 8) != 3
+        || ct::orca::rowIntervals(80, 8) != 7 || ct::orca::rowIntervals(2040, 8) != 7
+        || ct::orca::rowIntervals(2044, 8) >= 0 || ct::orca::rowIntervals(-1, 4) >= 0
+        || !ct::orca::validPulsePeriod(33325000, 33334) || !ct::orca::validPulsePeriod(33336000, 33334)
+        || ct::orca::validPulsePeriod(66668000, 33334) || ct::orca::validPulsePeriod(0, 33334)
+        || std::abs(rowSpan - 9.968481303) > 1e-6)
+    {
+        std::cerr << "ORCA readout planning regression\n";
+        return 81;
+    }
+    const auto conservative = ct::makeFlyTimingPlan(180, 1080, 1, 1024, 10.007459, 33.334, rowSpan);
+    const auto slowRows = ct::makeFlyTimingPlan(180, 1080, 1, 1024, 10.004211, 33.3257, 33.22827);
+    const auto unguarded = ct::makeFlyTimingPlan(180, 1080, 1, 1024, 10.007459, 33.334);
+    if (!conservative.valid || conservative.rawFrameStride != 2 || slowRows.rawFrameStride != 4
+        || unguarded.rawFrameStride != 1
+        || ct::makeFlyTimingPlan(180, 1080, 1, 1024, 10, 33, -0.5).valid
+        || ct::makeFlyTimingPlan(180, 1080, 1, 1024, 10, 33, std::numeric_limits<double>::infinity()).valid
+        || conservative.flySpeedDegPerSec > conservative.maxFlySpeedDegPerSec)
+    {
+        std::cerr << "ORCA rolling shutter motion budget regression\n";
+        return 82;
+    }
+
     const ct::FlyTimingPlan flyTiming = ct::makeFlyTimingPlan(180.0, 1080, 1.0, 1600.0, 5.0, 12.0);
     if (!flyTiming.valid || flyTiming.rawFrameStride != 2
         || std::abs(flyTiming.projectionIntervalMs - 24.0) > 1e-9
@@ -531,6 +569,29 @@ int main()
     {
         std::cerr << "Timing profile cache round-trip failed: " << timingCacheError.toStdString() << "\n";
         return 57;
+    }
+    ct::TimingProfile orcaProfile = profile;
+    orcaProfile.key.cameraIdentity = "Hamamatsu C13440-20CU/DCAM";
+    orcaProfile.key.roiWidth = orcaProfile.key.roiHeight = 2048;
+    orcaProfile.key.readoutMode = full.readoutName();
+    orcaProfile.key.triggerMode = full.triggerName();
+    orcaProfile.readout = readout;
+    orcaProfile.actualExposureMs = 10.007459;
+    orcaProfile.analysis.fittedPeriodMs = 33.334;
+    orcaProfile.timingSource = "dcam_camera_timestamp";
+    ct::TimingProfileCache orcaCache;
+    orcaCache.upsert(orcaProfile);
+    const auto orcaFile = tempDir.filePath("orca-timing.json");
+    ct::TimingProfileKey oldKey = orcaProfile.key;
+    oldKey.triggerMode = "internal_timed";
+    oldKey.readoutMode = "DCAM MONO16 slow scan";
+    if (!orcaCache.saveAtomic(orcaFile) || !orcaCache.load(orcaFile)
+        || !orcaCache.find(orcaProfile.key) || orcaCache.find(oldKey)
+        || !orcaCache.find(orcaProfile.key)->readout.matches(full)
+        || orcaCache.find(orcaProfile.key)->readout.pulseUs != 33334)
+    {
+        std::cerr << "ORCA clock profile isolation failed\n";
+        return 83;
     }
     ct::TimingProfile changedProfile = profile;
     changedProfile.analysis.fittedPeriodMs = 13.0;

@@ -51,6 +51,8 @@ struct PvcamCaptureSettings
     bool allowFrameIntervalDecimation = false;
     int rawFrameStride = 1;
     double baselineRawFramePeriodMs = 0.0;
+    orca::Readout calibratedReadout;
+    double calibratedExposureMs = 0.0;
     // Bounded in-flight frame storage.  CT routing persists frames through
     // the writer; this is deliberately not sized to the projection count.
     int framePoolCapacity = 128;
@@ -86,6 +88,7 @@ struct PvcamTimingCalibrationResult
     QString cameraName;
     QString cameraPartNumber;
     QString cameraSerial;
+    orca::Readout readout;
     QString readoutMode;
     QString readoutPort;
     QString readoutSpeed;
