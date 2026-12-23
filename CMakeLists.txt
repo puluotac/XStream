@@ -23,8 +23,7 @@ find_package(Qt6 6.6 REQUIRED COMPONENTS Core Gui Widgets Network)
 find_package(OpenCV REQUIRED)
 find_package(CUDAToolkit REQUIRED)
 
-# BL13HB handoff: this source tree is exclusively for offline validation.
-# Always exclude the acquisition SDK, even on hosts with PVCAM installed.
+# BL13HB currently builds the offline application, even on hosts with PVCAM.
 set(PVCAM_FOUND OFF)
 message(STATUS "BL13HB OFFLINE ONLY: no PVCAM and no hardware connections")
 
@@ -212,7 +211,8 @@ qt_add_executable(ct_workstation_app
     src/ui/ZoomPanImageView.cpp
 )
 
-execute_process(COMMAND git describe --always --dirty
+# Identify the BL13HB checkout without inheriting a BL16U2 release tag.
+execute_process(COMMAND git describe --always --dirty "--exclude=*" --abbrev=12
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     OUTPUT_VARIABLE CT_SOURCE_REVISION OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
 if(CT_SOURCE_REVISION STREQUAL "")
@@ -220,7 +220,7 @@ if(CT_SOURCE_REVISION STREQUAL "")
 endif()
 target_compile_definitions(ct_workstation_app
     PRIVATE
-        CT_STREAM_VERSION=\"0.1.0+BL13HB-offline-46137c6-local\"
+        CT_STREAM_VERSION=\"${PROJECT_VERSION}+BL13HB-offline-${CT_SOURCE_REVISION}\"
 )
 
 target_link_libraries(ct_workstation_app

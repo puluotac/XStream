@@ -1,9 +1,11 @@
 # BL13HB 离线构建与验收
 
-本分支以 `46137c68a5f8747b48c67c3090bf27857b17cc6e` 为基础，带 BL16U2 当前的预览平场判断、右侧图窗刷新与左栏滚动改动。离线差异仅用于移植验证。不要合并回生产，不要复制 BL16U2 的可执行目录或会话、Timing 和恢复记录。
+本页适用于 `BL13HB` 分支当前的离线构建。版本起点与移植流程见[版本维护](README.md)。请使用独立的源码和构建目录，保留已验收的离线桌面版。不要复制 BL16U2 的可执行目录、会话、Timing 或恢复记录。
+
+采集和重建记录中的 `SOFTWARE_VERSION` 包含 `BL13HB-offline` 和配置时的 Git 提交号。切换提交后重新运行 CMake 配置。存在未提交的已跟踪文件改动时，版本号带 `-dirty`。缺少 Git 或提交历史时显示 `unknown`。
 
 - 本分支移除自动电机连接和真实 PVCAM 链接，修正了无 PVCAM 编译时的 exposureMilliseconds 作用域。Kohzu 控制器只接受指定协议测试进程的本机回环模拟器。界面仍能看到旧相机和电机控件，不能用它采集。
-- 滨松 ORCA-Flash4.0 V3 需要另做 DCAM 适配，确认相机铭牌、USB 3 或 Camera Link、采集卡、位深、时间戳与触发方式。保留原控制系统。Kohzu 同品牌也必须重新核实控制器型号、轴映射、行程、速度单位与联锁。
+- 滨松 ORCA-Flash4.0 V3 已完成独立 DCAM 枚举，离线构建不依赖 DCAM。相机接入 XStream 和运动控制器适配需分别验证，详见[现场差异](README.md#现场差异)。
 - 源端 Windows 10 x64 上实测通过 15 项 CTest，包括步进和飞扫模拟、掉光恢复、CUDA 重建、去环与三维拼接。目标机须单独验收。CUDA 13.2.1、VS 2022 v143、CMake 4.2.1、Qt 6.10.1 MSVC x64、Ninja 1.12.1、OpenCV 4.12 为本轮基线。BL13HB RTX 5000 Ada 对应 SM 8.9。
 - 硬盘目录 `BL13HB_Offline_Kit` 大文件不上传 Git。先核对包内摘要。按需要用 02_MSVC/VS2022 中的微软官方布局进行离线安装，参数 `--noWeb`，选择 C++ 工具、x64 MSVC 和 Windows SDK 22621。若本机已有兼容环境先复用。使用 01_Tools 中的 CUDA 本地安装程序，保留已验收的驱动，选择开发工具和 cuFFT。遵循本机软件安装、授权和重启流程。03_Camera_reference 本轮不安装。
 - 将 01_Tools 中的 Qt、OpenCV、CMake 与 Ninja 压缩包解到同一短路径。Git 可用已有安装。不要套用 BL16U2 的 E 盘预设。下面示例假设依赖解到 D:\XS\tools，在新的 VS 2022 x64 Developer PowerShell、独立源码根目录执行。逐行检查错误，调整路径。使用全新构建目录，避免读取其他站点缓存。
