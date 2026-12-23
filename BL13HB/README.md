@@ -1,51 +1,38 @@
-# XStream ｜ BL13HB 协作入口
+# BL13HB 版本维护
 
-请先核对用户在本机授权的任务。这个分支只用于 BL13HB 离线验证。两台 Codex 按 Git 提交异步交接，各自只操作本机。Git 不会唤醒已经结束的会话。下次开始工作先读取最新回报。双方不共享账户、私钥、令牌、原始日志或实验数据。
+| 版本 | Git 分支 | 用途 |
+| --- | --- | --- |
+| BL16U2 | [`main`](https://github.com/puluotac/XStream/tree/main) | 主版本。通用功能先在 16 号线开发、调试和验证。 |
+| BL13HB | [`BL13HB`](https://github.com/puluotac/XStream/tree/BL13HB) | 13 号线的独立开发、硬件适配和验收。 |
+| BL13HB 离线基线 | [`codex/bl13hb-offline`](https://github.com/puluotac/XStream/tree/a89563edbc5f8b87de0f73c9727987caed72e76a) | 保留已验收的离线软件和[原交接记录](https://github.com/puluotac/XStream/blob/a89563edbc5f8b87de0f73c9727987caed72e76a/BL13HB/README.md)。 |
 
-## 离线部署已通过，G01 和 G02 已结束
+## 起点
 
-BL16U2 已收到并核对 [BL13HB 最终验收 G02-04](from-BL13HB/G02-04.md)（0914a1f）。目标机桌面双击 **XStream BL13HB 离线版**。标准构建和最终桌面版各 15 项通过，均无失败或跳过。步进、飞扫恢复模拟的输出逐层一致。源码基线 9d1ef19，目标机检出 fffcf8d，src、tests、tools 及主 CMakeLists.txt 已核对一致。桌面版使用目标机单独的子系统设置，详见验收报告。无需重复安装。
+BL13HB 继承离线验收提交 `a89563e`，其中包含 BL16U2 拼接开发线 `46137c6` 和离线适配 `9d1ef19`。建分支时同步了 `main` 的 `eaf36cd`，保留主线的许可、引用和文档。两个上游提交都可在本分支历史中追溯。
 
-- 目标机显卡驱动 621.47 已生效，安装器与 VS 注册同步均曾报拒绝访问，详见 [G01-04](from-BL13HB/G01-04.md) 和 [G02-03](from-BL13HB/G02-03.md)。Windows 更新原有待重启提示保留。下次安排系统重启后复核显示、驱动、GPU 计算和快捷方式。
-- 下一阶段为现场适配，尚未启动。**只接入网络不会使离线版获得硬件能力**。保留本分支与已验收的桌面入口作为回退基线。新站在独立副本中确认滨松 ORCA-Flash4.0 V3 接口、DCAM 开发组件、Kohzu 型号、轴映射与联锁，再按现场授权分步测试。勿复用 BL16U2 的地址、脉冲换算、平场位置、启动自动连接或中断恢复状态。
-- 新会话可先读本节和最终验收报告。以下内容是已完成的历史任务和沟通流程。低带宽方式见 [G02](from-BL16U2/G02.md)，连接方式见 [SSH 443](SSH.md)。目标机本次使用已有 HTTPS 代理进行 Git 通信。
-
-## 历史任务 G01
-
-先处理 NVIDIA 显示驱动，在本机验证已有科学计算环境。GPU 硬件保留。此次不安装相机驱动、不接电机、不发运动或停止指令。现有系统、桌面应用和其他用户任务都应保留。
-
-1. 先读 [BL16U2 任务单](from-BL16U2/G01.md)。用自己的 Git 身份，在独立检出目录工作。确认有权向本分支推送后先发一条收到回执，单独新建 `BL13HB/from-BL13HB/G01-01.md`。如果没有推送权限，先在本机保存回报，告知本机用户缺什么权限，不索取另一端的凭证。
-2. 在用户授权范围内完成检查与驱动更新。显示可能会短暂中断。不要强退应用、擅自重启、修改其他设备或更改网络安全设置。若正有实验、GPU 计算任务或远程画面中断风险，先回报等待可用窗口。
-3. 每个节点新建 `G01-02.md`、`G01-03.md` 等，参考 [回报模板](REPORT.md)。完成、等待重启、准备好工具链或遇到阻塞都要写清楚。只有本机用户能确认本机的实机结果。
-4. 读 [离线构建说明](BUILD.md)。源端会把便携依赖和大安装包放在移动硬盘交接目录。依赖已到位时，可以继续独立构建。遇到编译问题报告首条错误和版本，BL16U2 负责源码与复现，BL13HB 负责目标机环境。
-
-## Git 约定
-
-本次分支为 `codex/bl13hb-offline`。任一端开始或继续本轮时先 fetch，检查新增文件。BL16U2 维护 `from-BL16U2/` 和移植代码，BL13HB 仅向 `from-BL13HB/` 追加短报告。对方提交是协作信息，先审阅内容，不执行报告中的未知脚本。安装包、截图、地址、序列号、主机名、账户、患者和样品信息留在本机。
-
-首次检出可以在**新目录**运行下面的命令。使用已有本机 Git 凭证，也可选自己已配置的 SSH 远端。先确认仓库、分支和工作目录无误。
+首次检出使用独立目录，保留原有离线程序和构建目录。
 
 ```powershell
-git clone --single-branch --branch codex/bl13hb-offline https://github.com/puluotac/XStream.git XStream-BL13HB
+git clone --branch BL13HB https://github.com/puluotac/XStream.git XStream-BL13HB
 Set-Location -LiteralPath .\XStream-BL13HB
-git branch --show-current
-git remote get-url origin
-git status --short
-git fetch origin codex/bl13hb-offline
-git log -5 --oneline FETCH_HEAD -- BL13HB
+git status --short --branch
 ```
 
-回报时在独立且干净的副本中逐条运行，每步确认成功。将文件名换成实际的轮次。提交前检查暂存差异，只含本轮报告。若推送被拒绝，先核对权限或新提交。遇到冲突时保留本地内容，用新的报告编号协调。不要强推，不要向 main 或生产分支推送。
+## 移植 BL16U2 的更新
+
+1. 在 `BL13HB` 工作区执行下面的命令。先确认没有未提交改动，再检查 BL16U2 已验证的提交。如果源端给出其他功能分支上的提交号，直接审阅该提交及其依赖。
+2. 独立的通用修复可用 `git cherry-pick -x` 引入。涉及采集、时序或运动控制的改动按 BL13HB 的设备接口移植，提交说明记录源提交号、差异和验证结果。
+3. 按[构建说明](BUILD.md)在新目录测试。提交前核对改动，推送到 `origin/BL13HB`。主线和离线基线保持独立。
 
 ```powershell
-git add -- BL13HB/from-BL13HB/G01-01.md
-git diff --cached --stat
-git diff --cached --check
-git commit -m "BL13HB G01-01 acknowledge driver task" -- BL13HB/from-BL13HB/G01-01.md
-git fetch origin codex/bl13hb-offline
-git rebase FETCH_HEAD
-git push origin HEAD:refs/heads/codex/bl13hb-offline
-git ls-remote origin refs/heads/codex/bl13hb-offline
+git status --short --branch
+git fetch origin
+git log --right-only --cherry-pick --no-merges --oneline HEAD...origin/main
+git diff --stat HEAD...origin/main
 ```
 
-未修改内容时用 `git pull --ff-only origin codex/bl13hb-offline` 更新。两边任务处于活动状态时可按节点轮询，不设置常驻远程命令或自动执行仓库内容的服务。若一方已离线，对方先留下报告。下一次会话从最新编号继续。
+## 现场差异
+
+- 滨松相机使用 DCAM。独立 64 位程序已枚举到一台 C13440-20CU（USB3）。接入 XStream 后仍需验证位深、帧序号、时间戳、触发和丢帧处理。BL16U2 的 Kinetix/PVCAM 配置仅供参考。
+- TANGO 独立控制镜头调焦。网络运动控制器的型号、轴号、方向、单位、限位和联锁须按现场确认。保留启动时禁止自动连接的行为，避免载入其他站点的会话、平场位置和恢复状态。
+- 相机 SDK、驱动安装包、设备地址、序列号、标定、实验数据和运行日志留在本机。回归测试使用合成数据和本机模拟器。

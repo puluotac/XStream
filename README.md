@@ -1,47 +1,19 @@
-# BL13HB 离线移植分支
+# XStream · BL13HB
 
-**BL13HB 离线部署已通过。** 见 [目标机验收结果](BL13HB/from-BL13HB/G02-04.md) 和 [协作入口](BL13HB/README.md)。相机和电机尚未适配。下方为 BL16U2 原项目说明，现场配置不适用于 BL13HB。
+这里是 **BL13HB** 的开发分支。**BL16U2** 仍是[主版本（`main`）](https://github.com/puluotac/XStream/tree/main)。通用功能先在 BL16U2 开发和验证，再按需移植到 BL13HB。两站分别维护相机、电机与现场标定。
 
-# CT Stream Workstation
+## 当前可用范围
 
-Windows C++/Qt6/CUDA workstation for BL16U2-style parallel-beam CT acquisition,
-hardware control, preview, and reconstruction.
+本分支从[已验收的离线版](BL13HB/from-BL13HB/G02-04.md)起步，保留 CUDA 重建、去环、拼接和中断恢复模拟。当前程序 `XStream_BL13HB_OFFLINE.exe` 仍以离线方式运行。
 
-## Stack
+- **相机**　BL13HB 使用滨松 ORCA-Flash4.0 V3（C13440-20CU，USB 3.0）。独立的 DCAM 检查已识别相机，XStream 内的预览和采集尚待接入。
+- **调焦**　镜头由独立 USB 连接的 TANGO 控制，使用 SwitchBoard。调焦与样品台的网络运动控制分开。
+- **运动**　现场控制器和轴映射待核实。当前构建仅允许本机运动模拟测试。
 
-- Visual Studio 2022 / MSVC x64
-- CMake
-- Qt6 Widgets
-- OpenCV
-- CUDA + cuFFT
-- PVCAM SDK for Kinetix camera integration
-- Kohzu ARIES/LYNX motor control over TCP/IP
+## 开发与验证
 
-## Configure
+- [BL13HB 版本维护和移植流程](BL13HB/README.md) · [离线构建和测试](BL13HB/BUILD.md)
+- [单次 CT 去环](docs/single_ct_ring_removal.md) · [拼接](docs/mosaic_ct.md) · [中断恢复](docs/mosaic_resume.md) · [验证记录](docs/mosaic_validation.md)
+- [BL16U2 操作手册](docs/MANUAL.md)和[工程说明](docs/ENGINEERING_NOTES.md)供上游实现参考。两站硬件参数须分别验证。
 
-```powershell
-cmake --preset vs2022-release
-cmake --build --preset build-release --config Release
-ctest --test-dir build/vs2022-release --output-on-failure -C Release
-```
-
-## Current Scope
-
-- Folder-based projection input for reconstruction.
-- Real-time FBP path with CPU full volume + GPU slab processing.
-- Offline FBP with a temporary projection store on disk and GPU reconstruction in Z chunks.
-- Flat/dark correction, optional Paganin phase retrieval, edge extension and FFT-based COR.
-- Optional [single-scan ring removal](docs/single_ct_ring_removal.md) for step and fly OfflineFBP jobs, with flat-group-aware correction and a per-run record.
-- Kinetix/PVCAM capture and live preview controls.
-- Kohzu ARIES motor UI for sample and detector axes.
-- Concurrent TIFF output with a configurable writer count. Ordinary CT defaults to 16-bit output.
-- [BL16U2 Mosaic](docs/mosaic_ct.md) step/fly acquisition and float32 OfflineFBP stitching. Registration uses measured motor positions, with rigid XY refinement for a single height and volumetric refinement across Z overlaps.
-
-OfflineFBP now uses the same detector axes as real-time FBP. The new offline
-slice orientation is the old orientation rotated 90 degrees clockwise.
-Reconstruct older Mosaic tiles from the original projections before combining
-them with new tiles. See [validation results](docs/mosaic_validation.md).
-
-Large CT datasets, build products, deployed DLLs, and reconstruction outputs are
-intentionally excluded from Git. See `docs/agent_notes.md` for current engineering
-state and handoff notes.
+原项目的许可、第三方说明和引用信息见 [LICENSE](LICENSE)、[NOTICE](NOTICE) 和 [CITATION.cff](CITATION.cff)。
