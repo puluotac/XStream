@@ -4,9 +4,9 @@
 
 ## 当前可用范围
 
-本分支从[已验收的离线版](BL13HB/from-BL13HB/G02-04.md)起步，保留 CUDA 重建、去环、拼接和中断恢复模拟。当前程序 `XStream_BL13HB_OFFLINE.exe` 仍以离线方式运行。
+本分支从[已验收的离线版](BL13HB/from-BL13HB/G02-04.md)起步，保留 CUDA 重建、去环、拼接和中断恢复模拟。新增 `XStream_BL13HB_DCAM.exe` 连接滨松相机，`XStream_BL13HB_OFFLINE.exe` 继续用于无硬件环境。
 
-- **相机**　BL13HB 使用滨松 ORCA-Flash4.0 V3（C13440-20CU，USB 3.0）。独立的 DCAM 检查已识别相机，XStream 内的预览和采集尚待接入。
+- **相机**　BL13HB 使用滨松 ORCA-Flash4.0 V3（C13440-20CU，USB 3.0）。点击 **Open Live** 连接并预览，支持 Snap、ROI、曝光、Timing 和 2D 采集。见[滨松版使用与实机验证](BL13HB/DCAM.md)。
 - **调焦**　镜头由独立 USB 连接的 TANGO 控制，使用 SwitchBoard。调焦与样品台的网络运动控制分开。
 - **运动**　现场控制器和轴映射待核实。当前构建仅允许本机运动模拟测试。
 

@@ -94,11 +94,12 @@ constexpr int kCtTabStep = 0;
 constexpr int kCtTabTiming = 1;
 constexpr int kCtTabFly = 2;
 constexpr int kCtTabTimeSeries = 3;
-// Temporary high-capacity profile for the 6500-frame full-frame 2D experiment.
-// At 3200x3200x16-bit this reserves about 133 GiB (binary).  It is deliberately
-// restricted to TimeSeries2D; Step/Fly and ordinary camera capture keep the
-// bounded pool so an accidental mode change cannot consume that memory.
-constexpr int kCtTimeSeriesFramePoolCapacity = 7000;
+// Preserve burst headroom for long runs without pre-touching 7000 full
+// frames for a short test. Leave room for in-flight writes and preview.
+int timeSeriesPoolCapacity(int count)
+{
+    return std::clamp(std::min(count, 7000) + 32, kCtFramePoolCapacity, 7000);
+}
 // Current CT dataset format. These names are fixed; the scan manifest records
 // acquisition facts and reconstruction.json records one reconstruction.
 constexpr int kCtFilePadding = 7;
@@ -322,8 +323,8 @@ const MotorAxisDefinition kMotorAxes[] = {
     { "V", "goniometer parallel beam", "SA10A-RB01", 2, "CH1-2", "deg", 1492.5373134328, 0.001, 0.1, -5.0, 4.0, 0.8, 0.8, 0.5 },
     { "Z", "sample height", "ZA16A-32F01", 18, "CH9-2", "um", 10.0, 1.0, 100.0, -25000.0, 25000.0, 160.0, 800.0, 0.5 },
     { "Y", "large horizontal stage", "XA16F-L2101", 3, "CH2-1", "um", 0.2, 10.0, 1000.0, -100000.0, 50000.0, 200.0, 2000.0, 0.5 },
-    { "Det_OT2_Z", "Kinetix detector vertical lift", "ZA16A-32F01", 22, "CH11-2", "um", 10.0, 1.0, 100.0, -25000.0, 25000.0, 100.0, 500.0, 0.5 },
-    { "Det_OT2_Y", "Kinetix detector horizontal travel", "XA16F-L2301", 9, "CH5-1", "um", 0.2, 10.0, 1000.0, -152000.0, 152000.0, 100.0, 500.0, 0.5 },
+    { "Det_OT2_Z", "ORCA detector vertical lift", "ZA16A-32F01", 22, "CH11-2", "um", 10.0, 1.0, 100.0, -25000.0, 25000.0, 100.0, 500.0, 0.5 },
+    { "Det_OT2_Y", "ORCA detector horizontal travel", "XA16F-L2301", 9, "CH5-1", "um", 0.2, 10.0, 1000.0, -152000.0, 152000.0, 100.0, 500.0, 0.5 },
 };
 
 QString motorDisplayUnit(const QString& unit)
@@ -498,7 +499,7 @@ double exposureMsFromSettings(const PvcamCaptureSettings& settings)
 
 QString cameraSnapPathForIndex(const QString& outputDir, const QString& filePrefix, int filePadding, int index)
 {
-    const QString prefix = filePrefix.isEmpty() ? QStringLiteral("kinetix_frame_") : filePrefix;
+    const QString prefix = filePrefix.isEmpty() ? QStringLiteral("orca_frame_") : filePrefix;
     const int padding = std::clamp(filePadding, 1, 12);
     QDir dir(outputDir);
     return dir.filePath(QStringLiteral("%1%2.tiff")
@@ -543,6 +544,13 @@ bool directoryHasAnyEntries(const QString& path)
 QJsonObject pvcamSettingsToJson(const PvcamCaptureSettings& settings)
 {
     QJsonObject obj;
+#ifdef CT_HAS_DCAM
+    obj["BACKEND"] = "DCAM";
+    obj["MODEL"] = "C13440-20CU";
+    obj["PIXEL_FORMAT"] = "MONO16";
+    obj["READOUT_MODE"] = camera::readoutMode(exposureMsFromSettings(settings));
+    obj["TRIGGER_MODE"] = camera::triggerMode(exposureMsFromSettings(settings));
+#endif
     obj["EXPOSURE_VALUE"] = settings.exposureValue;
     switch (settings.exposureUnit)
     {
@@ -860,7 +868,7 @@ qint64 previewIntervalForRoi(int width, int height)
     const qint64 pixels = static_cast<qint64>(std::max(1, width)) * static_cast<qint64>(std::max(1, height));
     if (pixels >= 2500LL * 2500LL)
     {
-        return 200; // 5 FPS for full-frame Kinetix preview.
+        return 200; // 5 FPS for full-frame ORCA preview.
     }
     if (pixels >= 1500LL * 1500LL)
     {
@@ -918,7 +926,11 @@ MainWindow::MainWindow(QWidget* parent)
     : QMainWindow(parent)
 {
     writeStartupTrace(QStringLiteral("MainWindow ctor begin"));
+#ifdef CT_HAS_DCAM
+    setWindowTitle(QStringLiteral("XStream BL13HB | Hamamatsu ORCA-Flash4.0 V3 | Motors offline"));
+#else
     setWindowTitle(QStringLiteral("XStream BL13HB OFFLINE | No camera or motor connection"));
+#endif
     resize(1850, 980);
     cameraPreviewFitInitialized_ = false;
     reconPreviewFitInitialized_ = false;
@@ -949,7 +961,7 @@ MainWindow::MainWindow(QWidget* parent)
     hardwareLayout->setContentsMargins(6, 6, 6, 6);
     hardwareLayout->setSpacing(6);
 
-    auto* cameraGroup = new QGroupBox(QStringLiteral("Kinetix Camera"), hardwareHost);
+    auto* cameraGroup = new QGroupBox(QStringLiteral("Hamamatsu ORCA-Flash4.0 V3"), hardwareHost);
     auto* cameraForm = new QFormLayout(cameraGroup);
     cameraForm->setContentsMargins(8, 8, 8, 8);
     cameraForm->setHorizontalSpacing(6);
@@ -960,6 +972,8 @@ MainWindow::MainWindow(QWidget* parent)
     cameraExposureSpin_ = makeSpin<QDoubleSpinBox>(cameraGroup, 1.0, 600000.0, 1.0);
     cameraExposureSpin_->setValue(10.0);
     cameraExposureSpin_->setDecimals(0);
+    cameraExposureSpin_->setToolTip(QStringLiteral("ORCA exposure: 1 ms to 10 s. Actual exposure is shown in State."));
+    cameraExposureSpin_->setKeyboardTracking(false);
     cameraExposureSpin_->setButtonSymbols(QAbstractSpinBox::NoButtons);
     cameraExposureUnitCombo_ = makeCombo(cameraGroup);
     cameraExposureUnitCombo_->addItems({ "us", "ms", "s" });
@@ -970,14 +984,16 @@ MainWindow::MainWindow(QWidget* parent)
     cameraExposureLayout->addWidget(cameraExposureUnitCombo_);
     auto* cameraExposureWidget = new QWidget(cameraGroup);
     cameraExposureWidget->setLayout(cameraExposureLayout);
-    cameraRoiXSpin_ = makeSpin<QSpinBox>(cameraGroup, 0, 3199, 1);
-    cameraRoiYSpin_ = makeSpin<QSpinBox>(cameraGroup, 0, 3199, 1);
-    cameraRoiWidthSpin_ = makeSpin<QSpinBox>(cameraGroup, 1, 3200, 1);
-    cameraRoiHeightSpin_ = makeSpin<QSpinBox>(cameraGroup, 1, 3200, 1);
+    cameraRoiXSpin_ = makeSpin<QSpinBox>(cameraGroup, 0, camera::maxOffset, camera::step);
+    cameraRoiYSpin_ = makeSpin<QSpinBox>(cameraGroup, 0, camera::maxOffset, camera::step);
+    cameraRoiWidthSpin_ = makeSpin<QSpinBox>(cameraGroup, camera::step, camera::extent, camera::step);
+    cameraRoiHeightSpin_ = makeSpin<QSpinBox>(cameraGroup, camera::step, camera::extent, camera::step);
+    for (auto* control : {cameraRoiXSpin_, cameraRoiYSpin_, cameraRoiWidthSpin_, cameraRoiHeightSpin_})
+        control->setToolTip(QStringLiteral("ORCA ROI: offsets and sizes align down to 4 pixels."));
     cameraRoiXSpin_->setValue(0);
     cameraRoiYSpin_->setValue(0);
-    cameraRoiWidthSpin_->setValue(3200);
-    cameraRoiHeightSpin_->setValue(3200);
+    cameraRoiWidthSpin_->setValue(camera::extent);
+    cameraRoiHeightSpin_->setValue(camera::extent);
     auto* cameraRoiXLayout = new QHBoxLayout();
     cameraRoiXLayout->setContentsMargins(0, 0, 0, 0);
     cameraRoiXLayout->setSpacing(6);
@@ -1002,7 +1018,7 @@ MainWindow::MainWindow(QWidget* parent)
     cameraRoiButtonLayout->addWidget(cameraResetRoiButton_);
     auto* cameraRoiButtonWidget = new QWidget(cameraGroup);
     cameraRoiButtonWidget->setLayout(cameraRoiButtonLayout);
-    cameraSnapPrefixEdit_ = new QLineEdit(QStringLiteral("kinetix_frame_"), cameraGroup);
+    cameraSnapPrefixEdit_ = new QLineEdit(QStringLiteral("orca_frame_"), cameraGroup);
     cameraSnapPaddingSpin_ = makeSpin<QSpinBox>(cameraGroup, 1, 12, 1);
     cameraSnapPaddingSpin_->setValue(6);
     cameraSnapIndexSpin_ = makeSpin<QSpinBox>(cameraGroup, 0, 999999999, 1);
@@ -1015,7 +1031,7 @@ MainWindow::MainWindow(QWidget* parent)
     cameraSnapIndexLayout->addWidget(cameraSnapIndexSpin_, 1);
     auto* cameraSnapIndexWidget = new QWidget(cameraGroup);
     cameraSnapIndexWidget->setLayout(cameraSnapIndexLayout);
-    cameraSaveDirEdit_ = new QLineEdit(QStringLiteral("E:/2026_Chun/2026_06_09/pvcam_capture_test"), cameraGroup);
+    cameraSaveDirEdit_ = new QLineEdit(camera::defaultDirectory(), cameraGroup);
     cameraSaveDirEdit_->setMinimumWidth(120);
     auto* cameraSaveBrowse = new QPushButton(QStringLiteral("..."), cameraGroup);
     connect(cameraSaveBrowse, &QPushButton::clicked, this, &MainWindow::browseCameraSaveDir);
@@ -1101,7 +1117,7 @@ MainWindow::MainWindow(QWidget* parent)
     ctTimingSourceValueLabel_ = new QLabel(QStringLiteral("-"), ctTimingPage);
     ctTimingExposureValueLabel_ = new QLabel(QStringLiteral("-"), ctTimingPage);
     ctTimingRoiValueLabel_ = new QLabel(QStringLiteral("-"), ctTimingPage);
-    ctTimingReadoutValueLabel_ = new QLabel(QStringLiteral("16-bit Dynamic Range"), ctTimingPage);
+    ctTimingReadoutValueLabel_ = new QLabel(QStringLiteral("DCAM MONO16 slow scan"), ctTimingPage);
     ctTimingSamplesValueLabel_ = new QLabel(QStringLiteral("3 warm-up + 10 measured"), ctTimingPage);
     ctTimingPeriodValueLabel_ = new QLabel(QStringLiteral("-"), ctTimingPage);
     ctTimingRateValueLabel_ = new QLabel(QStringLiteral("-"), ctTimingPage);
@@ -1251,7 +1267,7 @@ MainWindow::MainWindow(QWidget* parent)
     ctForm->addRow(QStringLiteral("Status"), ctStatusWidget);
     ctForm->addRow(QStringLiteral("Progress"), ctProgressBar_);
     ctForm->addRow(QStringLiteral("Writer"), ctWriterLabel_);
-    ctForm->addRow(QStringLiteral("PVCAM Ring"), ctPvcamRingLabel_);
+    ctForm->addRow(QStringLiteral("DCAM Ring"), ctPvcamRingLabel_);
     ctForm->addRow(QStringLiteral("Buffer"), ctBufferLabel_);
     ctForm->addRow(QStringLiteral("Frame Timing"), ctFrameTimingLabel_);
     ctForm->addRow(ctButtonWidget);
@@ -1626,7 +1642,7 @@ MainWindow::MainWindow(QWidget* parent)
     auto* cameraPanel = new QWidget(imageRow);
     cameraPanel->setStyleSheet("background-color:#1e1e1e;border-radius:6px;");
     auto* cameraPanelLayout = new QVBoxLayout(cameraPanel);
-    auto* cameraTitle = new QLabel(QStringLiteral("Kinetix Projection"), cameraPanel);
+    auto* cameraTitle = new QLabel(QStringLiteral("ORCA Projection"), cameraPanel);
     cameraTitle->setAlignment(Qt::AlignCenter);
     cameraTitle->setStyleSheet("color:#4fa7ff;font-weight:bold;font-size:16px;margin-bottom:5px;");
     cameraPanelLayout->addWidget(cameraTitle);
@@ -1711,7 +1727,7 @@ MainWindow::MainWindow(QWidget* parent)
     startCameraWorker();
     writeStartupTrace(QStringLiteral("Camera worker started; starting motor worker"));
     startMotorWorker();
-    writeStartupTrace(QStringLiteral("BL13HB OFFLINE: automatic motor connection disabled"));
+    writeStartupTrace(QStringLiteral("BL13HB: automatic motor connection disabled"));
     updateMotorUiEnabled();
 
     writeStartupTrace(QStringLiteral("Connecting UI signals"));
@@ -1741,6 +1757,21 @@ MainWindow::MainWindow(QWidget* parent)
         updateCtTimeSeriesDerivedParams();
         updateContinuousTimingUi();
     });
+#ifdef CT_HAS_DCAM
+    // Debounce edits so changing a value and its unit only restarts Live once.
+    auto* exposureTimer = new QTimer(this);
+    exposureTimer->setSingleShot(true);
+    exposureTimer->setInterval(400);
+    auto scheduleExposure = [this, exposureTimer]() {
+        if (cameraLiveRunning_ && !applyingConfig_) exposureTimer->start();
+    };
+    connect(cameraExposureSpin_, &QDoubleSpinBox::valueChanged, this, scheduleExposure);
+    connect(cameraExposureUnitCombo_, &QComboBox::currentTextChanged, this, scheduleExposure);
+    connect(exposureTimer, &QTimer::timeout, this, [this]() {
+        if (cameraLiveRunning_ && !ctRunning_ && !timingCalibrationRunning_) stopCameraLivePreview(true);
+    });
+    connect(cameraLiveButton_, &QPushButton::clicked, exposureTimer, &QTimer::stop);
+#endif
     connect(cameraExposureSpin_, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [this](double) {
         invalidateTimingCalibration(QStringLiteral("Exposure changed."));
         updateCtFlyDerivedParams();
@@ -1768,6 +1799,7 @@ MainWindow::MainWindow(QWidget* parent)
         updateCtTimeSeriesDerivedParams();
     });
     connect(ctProjectionNumSpin_, qOverload<int>(&QSpinBox::valueChanged), this, [this](int) {
+        if (ctModeTabs_->currentIndex() == kCtTabTimeSeries) updateCtModeUiState();
         updateCtFlyDerivedParams();
         updateCtTimeSeriesDerivedParams();
     });
@@ -1962,6 +1994,7 @@ void MainWindow::applyConfig(const AppConfig& config)
     cameraRoiYSpin_->setValue(config.cameraUi.roiY);
     cameraRoiWidthSpin_->setValue(config.cameraUi.roiWidth);
     cameraRoiHeightSpin_->setValue(config.cameraUi.roiHeight);
+    normalizeCameraRoi();
     cameraSnapPrefixEdit_->setText(config.cameraUi.snapPrefix);
     cameraSnapPaddingSpin_->setValue(config.cameraUi.snapPadding);
     cameraSnapIndexSpin_->setValue(config.cameraUi.snapIndex);
@@ -2153,7 +2186,8 @@ QString MainWindow::sessionConfigPath() const
 
 QString MainWindow::timingProfileCachePath() const
 {
-    return QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("timing_profiles.json"));
+    return QDir(qEnvironmentVariable("CT_UI_SMOKE", QCoreApplication::applicationDirPath()))
+        .filePath(QStringLiteral("timing_profiles.json"));
 }
 
 QString MainWindow::ctRecoveryStatePath() const
@@ -2218,18 +2252,18 @@ void MainWindow::inspectInterruptedCtSession()
 TimingProfileKey MainWindow::timingProfileKeyFromUi() const
 {
     TimingProfileKey key;
-    key.cameraIdentity = QStringLiteral("Kinetix/PVCAM");
-    key.readoutMode = QStringLiteral("16-bit Dynamic Range");
-    key.triggerMode = QStringLiteral("internal_timed");
+    key.cameraIdentity = QStringLiteral("Hamamatsu C13440-20CU/DCAM");
     const PvcamTimingCalibrationSettings settings = timingCalibrationSettingsFromUi();
     PvcamCaptureSettings exposureSettings;
     exposureSettings.exposureValue = settings.exposureValue;
     exposureSettings.exposureUnit = settings.exposureUnit;
     key.exposureMs = exposureMsFromSettings(exposureSettings);
+    key.readoutMode = camera::readoutMode(key.exposureMs);
+    key.triggerMode = camera::triggerMode(key.exposureMs);
     key.roiX = cameraRoiXSpin_ ? cameraRoiXSpin_->value() : 0;
     key.roiY = cameraRoiYSpin_ ? cameraRoiYSpin_->value() : 0;
-    key.roiWidth = cameraRoiWidthSpin_ ? cameraRoiWidthSpin_->value() : 3200;
-    key.roiHeight = cameraRoiHeightSpin_ ? cameraRoiHeightSpin_->value() : 3200;
+    key.roiWidth = cameraRoiWidthSpin_ ? cameraRoiWidthSpin_->value() : camera::extent;
+    key.roiHeight = cameraRoiHeightSpin_ ? cameraRoiHeightSpin_->value() : camera::extent;
     return key;
 }
 
@@ -2246,7 +2280,8 @@ bool MainWindow::restoreTimingProfileForCurrentUi(bool logHit)
     timingCalibrationResult_.ok = profile->analysis.valid;
     timingCalibrationResult_.message = QStringLiteral("Timing restored from cached profile.");
     timingCalibrationResult_.timingSource = profile->timingSource;
-    timingCalibrationResult_.exposureMs = key.exposureMs;
+    timingCalibrationResult_.exposureMs = profile->actualExposureMs > 0
+        ? profile->actualExposureMs : key.exposureMs;
     timingCalibrationResult_.roiX = key.roiX;
     timingCalibrationResult_.roiY = key.roiY;
     timingCalibrationResult_.roiWidth = key.roiWidth;
@@ -2300,6 +2335,7 @@ void MainWindow::storeTimingProfile(const PvcamTimingCalibrationResult& result)
     profile.bitDepth = result.bitDepth;
     profile.metadataVersion = result.metadataVersion;
     profile.timingSource = result.timingSource;
+    profile.actualExposureMs = result.exposureMs;
     profile.readoutPort = result.readoutPort;
     profile.readoutSpeed = result.readoutSpeed;
     profile.gain = result.gain;
@@ -2342,8 +2378,8 @@ PvcamTimingCalibrationSettings MainWindow::timingCalibrationSettingsFromUi() con
         : PvcamExposureUnit::Milliseconds;
     settings.roiX = cameraRoiXSpin_ ? cameraRoiXSpin_->value() : 0;
     settings.roiY = cameraRoiYSpin_ ? cameraRoiYSpin_->value() : 0;
-    settings.roiWidth = cameraRoiWidthSpin_ ? cameraRoiWidthSpin_->value() : 3200;
-    settings.roiHeight = cameraRoiHeightSpin_ ? cameraRoiHeightSpin_->value() : 3200;
+    settings.roiWidth = cameraRoiWidthSpin_ ? cameraRoiWidthSpin_->value() : camera::extent;
+    settings.roiHeight = cameraRoiHeightSpin_ ? cameraRoiHeightSpin_->value() : camera::extent;
     settings.warmupFrames = 3;
     settings.sampleFrames = 10;
     settings.ringFrameCount = 64;
@@ -2446,6 +2482,7 @@ void MainWindow::startTimingCalibration()
         return;
     }
 
+    normalizeCameraRoi();
     timingCalibrationSettings_ = timingCalibrationSettingsFromUi();
     timingCalibrationRunning_ = true;
     timingCalibrationValid_ = false;
@@ -2469,7 +2506,7 @@ void MainWindow::startTimingCalibration()
     cameraRoiWidthSpin_->setEnabled(false);
     cameraRoiHeightSpin_->setEnabled(false);
     updateCtModeUiState();
-    appendLog(QStringLiteral("Starting Kinetix timing calibration."));
+    appendLog(QStringLiteral("Starting ORCA timing calibration."));
     QMetaObject::invokeMethod(cameraWorker_, "calibrateContinuousTiming", Qt::QueuedConnection,
         Q_ARG(ct::PvcamTimingCalibrationSettings, timingCalibrationSettings_));
 }
@@ -2504,7 +2541,7 @@ void MainWindow::handleTimingCalibrationResult(const PvcamTimingCalibrationResul
     {
         ctTimingSourceValueLabel_->setText(result.timingSource == QStringLiteral("embedded_hardware_metadata")
             ? QStringLiteral("Embedded hardware metadata v%1").arg(result.metadataVersion)
-            : QStringLiteral("Qualified driver timing"));
+            : QStringLiteral("DCAM camera timestamp"));
     }
     if (ctTimingExposureValueLabel_)
     {
@@ -2517,7 +2554,7 @@ void MainWindow::handleTimingCalibrationResult(const PvcamTimingCalibrationResul
     }
     if (ctTimingReadoutValueLabel_)
     {
-        ctTimingReadoutValueLabel_->setText(QStringLiteral("Dynamic Range, %1-bit").arg(result.bitDepth));
+        ctTimingReadoutValueLabel_->setText(result.readoutMode);
     }
     if (ctTimingSamplesValueLabel_)
     {
@@ -2660,13 +2697,11 @@ void MainWindow::updateCtModeUiState()
             ? std::numeric_limits<int>::max() : 20000);
 
     // Show the capacity that will actually be used before acquisition starts.
-    // The 2D experiment has a temporary 7000-frame pool, while Step/Fly keep
-    // the normal bounded pool.  During acquisition the live pool callback
-    // replaces this preview with in-use/peak values.
+    // The live pool callback replaces this estimate during acquisition.
     if (ctBufferLabel_ && !ctRunning_)
     {
         const int previewCapacity = timeSeriesMode
-            ? kCtTimeSeriesFramePoolCapacity
+            ? timeSeriesPoolCapacity(ctProjectionNumSpin_->value())
             : kCtFramePoolCapacity;
         const qint64 frameBytes = static_cast<qint64>(std::max(1, cameraRoiWidthSpin_ ? cameraRoiWidthSpin_->value() : 1))
             * static_cast<qint64>(std::max(1, cameraRoiHeightSpin_ ? cameraRoiHeightSpin_->value() : 1)) * 2;
@@ -3243,6 +3278,9 @@ void MainWindow::startCameraWorker()
         }
     });
     connect(cameraWorker_, &PvcamCameraWorker::frameReady, this, [this](const CameraFrame& frame) {
+#ifdef CT_HAS_DCAM
+        if (cameraWorker_) cameraWorker_->previewConsumed();
+#endif
         if (ctRunning_ && !ctStopRequested_ && ctWaitingForFrame_)
         {
             enqueueCtFrame(frame);
@@ -3395,11 +3433,11 @@ void MainWindow::startCameraWorker()
                     ctCurrentFrameBatchStartedMs_ = 0;
                     ++ctFrameBatchCount_;
                 }
-                appendLog(QStringLiteral("Kinetix 2D time series capture %1: %2")
+                appendLog(QStringLiteral("ORCA 2D time series capture %1: %2")
                     .arg(ok ? QStringLiteral("ok") : QStringLiteral("failed"), message));
                 if (!ok && !ctStopRequested_)
                 {
-                    ctPendingFinishErrorMessage_ = QStringLiteral("Kinetix 2D time series failed: %1").arg(message);
+                    ctPendingFinishErrorMessage_ = QStringLiteral("ORCA 2D time series failed: %1").arg(message);
                 }
                 if (ctWriter_ && ctWriterFinishRequestedMs_ <= 0)
                 {
@@ -3428,12 +3466,12 @@ void MainWindow::startCameraWorker()
                     ctCurrentFrameBatchStartedMs_ = 0;
                     ++ctFrameBatchCount_;
                 }
-                appendLog(QStringLiteral("Kinetix fly scan capture %1: %2")
+                appendLog(QStringLiteral("ORCA fly scan capture %1: %2")
                     .arg(ok ? QStringLiteral("ok") : QStringLiteral("failed"), message));
                 if (!ok)
                 {
                     if (ctPendingFinishErrorMessage_.isEmpty() && !ctStopRequested_)
-                        ctPendingFinishErrorMessage_ = QStringLiteral("Kinetix fly scan failed: %1").arg(message);
+                        ctPendingFinishErrorMessage_ = QStringLiteral("ORCA fly scan failed: %1").arg(message);
                     if (!ctStopRequested_ && kohzuController_)
                     {
                         QMetaObject::invokeMethod(kohzuController_, "stopAllAxes", Qt::QueuedConnection);
@@ -3461,7 +3499,7 @@ void MainWindow::startCameraWorker()
             }
             if (!ok && !ctReplayRunning_)
             {
-                finishCtAcquisition(false, QStringLiteral("Kinetix capture failed outside prepared CT path: %1").arg(message));
+                finishCtAcquisition(false, QStringLiteral("ORCA capture failed outside prepared CT path: %1").arg(message));
             }
             return;
         }
@@ -3480,7 +3518,7 @@ void MainWindow::startCameraWorker()
         {
             cameraSnapIndexSpin_->setValue(std::min(cameraSnapIndexSpin_->maximum(), completedSingleSnapIndex + 1));
         }
-        appendLog(QStringLiteral("Kinetix capture %1: %2").arg(ok ? QStringLiteral("ok") : QStringLiteral("failed"), message));
+        appendLog(QStringLiteral("ORCA capture %1: %2").arg(ok ? QStringLiteral("ok") : QStringLiteral("failed"), message));
         if (timingCalibrationPendingAfterLiveStop_)
         {
             timingCalibrationPendingAfterLiveStop_ = false;
@@ -3504,7 +3542,7 @@ void MainWindow::startCameraWorker()
         if (shuttingDown_ || !ctRunning_ || ctReplayRunning_) { return; }
         if (!ok)
         {
-            finishCtAcquisition(false, QStringLiteral("Kinetix CT prepared setup failed: %1").arg(message));
+            finishCtAcquisition(false, QStringLiteral("ORCA CT prepared setup failed: %1").arg(message));
             return;
         }
         ctPreparedReadyMs_ = QDateTime::currentMSecsSinceEpoch();
@@ -3532,7 +3570,7 @@ void MainWindow::startCameraWorker()
         if (shuttingDown_ || !ctRunning_ || ctReplayRunning_) { return; }
         if (!ok)
         {
-            finishCtAcquisition(false, QStringLiteral("Kinetix CT prepared capture failed: %1").arg(message));
+            finishCtAcquisition(false, QStringLiteral("ORCA CT prepared capture failed: %1").arg(message));
             return;
         }
         if (ctCurrentFrameBatchStartedMs_ > 0)
@@ -3568,7 +3606,7 @@ void MainWindow::startCameraWorker()
             appendLog(message);
             if (!ok)
             {
-                ctPendingFinishErrorMessage_ = QStringLiteral("Kinetix 2D continuous start failed: %1").arg(message);
+                ctPendingFinishErrorMessage_ = QStringLiteral("ORCA 2D continuous start failed: %1").arg(message);
                 if (ctWriter_ && ctWriterFinishRequestedMs_ <= 0)
                 {
                     ctWriterFinishRequestedMs_ = QDateTime::currentMSecsSinceEpoch();
@@ -3591,21 +3629,21 @@ void MainWindow::startCameraWorker()
         appendLog(message);
         if (!ok)
         {
-            finishCtAcquisition(false, QStringLiteral("Kinetix fly continuous start failed: %1").arg(message));
+            finishCtAcquisition(false, QStringLiteral("ORCA fly continuous start failed: %1").arg(message));
             return;
         }
         startCtFlyScanMotorSweep();
     });
     cameraThread_.start();
-    // Continuous PVCAM polling must win a scheduling race against TIFF
+    // Continuous DCAM polling must win a scheduling race against TIFF
     // compression. The writer is bounded and non-blocking; letting the camera
     // thread run at high priority prevents a transient CPU burst from filling
     // the hardware ring and turning into a frame-number gap.
     cameraThread_.setPriority(QThread::HighPriority);
     cameraWarmOpenComplete_ = true;
     cameraWarmOpenCompletedMs_ = QDateTime::currentMSecsSinceEpoch();
-    appendLog(QStringLiteral("Kinetix warm open deferred; camera will open on Live/Snap/CT."));
-    writeStartupTrace(QStringLiteral("PVCAM warmOpen deferred until first camera use"));
+    appendLog(QStringLiteral("ORCA warm open deferred; camera will open on Live/Snap/CT."));
+    writeStartupTrace(QStringLiteral("DCAM warmOpen deferred until first camera use"));
 
     ctWriter_ = new CtTiffWriter();
     ctWriter_->moveToThread(&ctWriterThread_);
@@ -3684,7 +3722,7 @@ void MainWindow::snapCameraFrame()
     if (mosaicRunning_) return;
     if (!cameraWorker_)
     {
-        appendLog(QStringLiteral("Kinetix worker is unavailable."));
+        appendLog(QStringLiteral("ORCA worker is unavailable."));
         return;
     }
 
@@ -3692,19 +3730,19 @@ void MainWindow::snapCameraFrame()
     {
         if (cameraSnapSaveInProgress_)
         {
-            appendLog(QStringLiteral("Kinetix snap is still saving; wait for it to finish before taking another snap."));
+            appendLog(QStringLiteral("ORCA snap is still saving; wait for it to finish before taking another snap."));
             return;
         }
         if (lastCameraSaveFrame_.empty())
         {
-            appendLog(QStringLiteral("No Kinetix live frame is available yet; wait for the first preview frame before Snap."));
+            appendLog(QStringLiteral("No ORCA live frame is available yet; wait for the first preview frame before Snap."));
             return;
         }
         const QString outputDir = cameraSaveDirEdit_->text();
         QDir().mkpath(outputDir);
         if (!QFileInfo(outputDir).isDir())
         {
-            appendLog(QStringLiteral("Kinetix snap failed: output directory is unavailable."));
+            appendLog(QStringLiteral("ORCA snap failed: output directory is unavailable."));
             return;
         }
         const int snapIndex = cameraSnapIndexSpin_->value();
@@ -3716,8 +3754,9 @@ void MainWindow::snapCameraFrame()
         const cv::Mat frameToSave = lastCameraSaveFrame_.clone();
         cameraSnapSaveInProgress_ = true;
         cameraSnapButton_->setEnabled(false);
-        appendLog(QStringLiteral("Saving Kinetix live snap in background: %1.").arg(framePath));
-        std::thread([this, framePath, frameToSave, snapIndex]() {
+        appendLog(QStringLiteral("Saving ORCA live snap in background: %1.").arg(framePath));
+        if (cameraSnapThread_.joinable()) cameraSnapThread_.join();
+        cameraSnapThread_ = std::thread([this, framePath, frameToSave, snapIndex]() {
             QString writeError;
             const bool ok = writeImageFile(framePath, frameToSave, &writeError);
             QMetaObject::invokeMethod(this, [this, ok, writeError, framePath, snapIndex]() {
@@ -3729,10 +3768,10 @@ void MainWindow::snapCameraFrame()
                     cameraSnapIndexSpin_->setValue(std::min(cameraSnapIndexSpin_->maximum(), snapIndex + 1));
                 }
                 appendLog(ok
-                    ? QStringLiteral("Kinetix live snap saved: %1.").arg(framePath)
-                    : QStringLiteral("Kinetix snap failed: could not save %1: %2.").arg(framePath, writeError));
+                    ? QStringLiteral("ORCA live snap saved: %1.").arg(framePath)
+                    : QStringLiteral("ORCA snap failed: could not save %1: %2.").arg(framePath, writeError));
             }, Qt::QueuedConnection);
-        }).detach();
+        });
         return;
     }
 
@@ -3760,13 +3799,14 @@ void MainWindow::snapCameraFrame()
     QDir().mkpath(outputDir);
     if (!QFileInfo(outputDir).isDir())
     {
-        appendLog(QStringLiteral("Kinetix snap failed: output directory is unavailable."));
+        appendLog(QStringLiteral("ORCA snap failed: output directory is unavailable."));
         cameraSnapButton_->setEnabled(true);
         cameraLiveButton_->setEnabled(true);
         cameraApplyRoiButton_->setEnabled(true);
         cameraResetRoiButton_->setEnabled(true);
         return;
     }
+    normalizeCameraRoi();
     const int snapIndex = cameraSnapIndexSpin_->value();
     const QString framePath = cameraSnapPathForIndex(
         outputDir,
@@ -3790,7 +3830,7 @@ void MainWindow::snapCameraFrame()
     settings.filePadding = cameraSnapPaddingSpin_->value();
     settings.singleFramePath = framePath;
 
-    appendLog(QStringLiteral("Snapping one Kinetix frame to %1: ROI x=%2 y=%3 w=%4 h=%5.")
+    appendLog(QStringLiteral("Snapping one ORCA frame to %1: ROI x=%2 y=%3 w=%4 h=%5.")
         .arg(framePath)
         .arg(settings.roiX)
         .arg(settings.roiY)
@@ -3809,7 +3849,7 @@ void MainWindow::toggleCameraLivePreview()
     ++liveRestoreGeneration_;
     if (!cameraWorker_)
     {
-        appendLog(QStringLiteral("Kinetix worker is unavailable."));
+        appendLog(QStringLiteral("ORCA worker is unavailable."));
         return;
     }
 
@@ -3841,6 +3881,10 @@ void MainWindow::toggleCameraLivePreview()
     cameraApplyRoiButton_->setEnabled(true);
     cameraResetRoiButton_->setEnabled(true);
     cameraLiveRunning_ = true;
+    normalizeCameraRoi();
+#ifdef CT_HAS_DCAM
+    cameraWorker_->prepareLiveRequest();
+#endif
 
     PvcamCaptureSettings settings;
     settings.frameCount = 1;
@@ -3856,7 +3900,7 @@ void MainWindow::toggleCameraLivePreview()
     settings.outputDir = cameraSaveDirEdit_->text();
     settings.previewIntervalMs = previewIntervalForRoi(settings.roiWidth, settings.roiHeight);
 
-    appendLog(QStringLiteral("Opening Kinetix live preview: exposure=%1 %2, ROI x=%3 y=%4 w=%5 h=%6, UI interval=%7 ms.")
+    appendLog(QStringLiteral("Opening ORCA live preview: exposure=%1 %2, ROI x=%3 y=%4 w=%5 h=%6, UI interval=%7 ms.")
         .arg(settings.exposureValue)
         .arg(cameraExposureUnitCombo_->currentText())
         .arg(settings.roiX)
@@ -3888,24 +3932,35 @@ void MainWindow::stopCameraLivePreview(bool restartAfterStop)
     cameraResetRoiButton_->setEnabled(false);
     if (wasLiveRunning)
     {
+#ifdef CT_HAS_DCAM
+        if (restartAfterStop) {
+            cameraWorker_->requestLiveRestart();
+            return;
+        }
+#endif
         QMetaObject::invokeMethod(cameraWorker_, "stopCapture", Qt::DirectConnection);
     }
+}
+
+void MainWindow::normalizeCameraRoi()
+{
+    const int x = camera::offset(cameraRoiXSpin_->value());
+    const int y = camera::offset(cameraRoiYSpin_->value());
+    const int width = camera::size(cameraRoiWidthSpin_->value(), x);
+    const int height = camera::size(cameraRoiHeightSpin_->value(), y);
+    cameraRoiXSpin_->setValue(x);
+    cameraRoiYSpin_->setValue(y);
+    cameraRoiWidthSpin_->setValue(width);
+    cameraRoiHeightSpin_->setValue(height);
 }
 
 void MainWindow::applyCameraRoi()
 {
     if (mosaicRunning_) return;
-    const int sensorWidth = 3200;
-    const int sensorHeight = 3200;
-    const int x = std::clamp(cameraRoiXSpin_->value(), 0, sensorWidth - 1);
-    const int y = std::clamp(cameraRoiYSpin_->value(), 0, sensorHeight - 1);
-    const int width = std::clamp(cameraRoiWidthSpin_->value(), 1, sensorWidth - x);
-    const int height = std::clamp(cameraRoiHeightSpin_->value(), 1, sensorHeight - y);
-    cameraRoiXSpin_->setValue(x);
-    cameraRoiYSpin_->setValue(y);
-    cameraRoiWidthSpin_->setValue(width);
-    cameraRoiHeightSpin_->setValue(height);
-    appendLog(QStringLiteral("Applied Kinetix ROI x=%1 y=%2 w=%3 h=%4.").arg(x).arg(y).arg(width).arg(height));
+    normalizeCameraRoi();
+    appendLog(QStringLiteral("Applied ORCA ROI x=%1 y=%2 w=%3 h=%4.")
+        .arg(cameraRoiXSpin_->value()).arg(cameraRoiYSpin_->value())
+        .arg(cameraRoiWidthSpin_->value()).arg(cameraRoiHeightSpin_->value()));
     if (cameraLiveRunning_)
     {
         stopCameraLivePreview(true);
@@ -3917,8 +3972,8 @@ void MainWindow::resetCameraRoiFullFrame()
     if (mosaicRunning_) return;
     cameraRoiXSpin_->setValue(0);
     cameraRoiYSpin_->setValue(0);
-    cameraRoiWidthSpin_->setValue(3200);
-    cameraRoiHeightSpin_->setValue(3200);
+    cameraRoiWidthSpin_->setValue(camera::extent);
+    cameraRoiHeightSpin_->setValue(camera::extent);
     applyCameraRoi();
 }
 
@@ -3968,7 +4023,7 @@ void MainWindow::updateCameraFrame(const CameraFrame& frame)
 
     if (cameraPreviewFrameCount_ == 1)
     {
-        appendLog(QStringLiteral("Kinetix preview first frame: %1x%2, bitDepth=%3, cvType=%4, stride=%5.")
+        appendLog(QStringLiteral("ORCA preview first frame: %1x%2, bitDepth=%3, cvType=%4, stride=%5.")
             .arg(frame.width)
             .arg(frame.height)
             .arg(frame.bitDepth)
@@ -4074,7 +4129,7 @@ void MainWindow::renderCameraPreviewWithCurrentWindow()
     }
     if (!currentCameraPreviewWindow_.isValid())
     {
-        appendLog(QStringLiteral("Kinetix preview render skipped: invalid display window."));
+        appendLog(QStringLiteral("ORCA preview render skipped: invalid display window."));
         return;
     }
 
@@ -4089,14 +4144,14 @@ void MainWindow::renderCameraPreviewWithCurrentWindow()
         }
         if (cameraPreviewFrameCount_ == 1)
         {
-            appendLog(QStringLiteral("Kinetix preview rendered first frame: %1x%2.")
+            appendLog(QStringLiteral("ORCA preview rendered first frame: %1x%2.")
                 .arg(image.width())
                 .arg(image.height()));
         }
     }
     else
     {
-        appendLog(QStringLiteral("Kinetix preview render failed: QImage is null."));
+        appendLog(QStringLiteral("ORCA preview render failed: QImage is null."));
     }
 }
 
@@ -4255,7 +4310,7 @@ void MainWindow::startCtAcquisition()
     // The derived Fly speed is constrained by the configured R-axis top
     // speed.  updateCtFlyDerivedParams() already exposes this as a red
     // validation warning, but the acquisition path must enforce it before
-    // arming PVCAM or sending WTB/APS.  Otherwise short exposures or very
+    // arming DCAM or sending WTB/APS.  Otherwise short exposures or very
     // small projection counts can produce multi-megapulse/s tables that the
     // ARIES controller rejects with WTB 607.
     if (requestedFlyMode)
@@ -4342,7 +4397,7 @@ void MainWindow::startCtAcquisition()
     ctSettings_.camera.roiHeight = cameraRoiHeightSpin_->value();
     ctSettings_.camera.queueCapacity = 1;
     ctSettings_.camera.framePoolCapacity = requestedTimeSeriesMode
-        ? kCtTimeSeriesFramePoolCapacity
+        ? timeSeriesPoolCapacity(ctSettings_.projectionCount)
         : kCtFramePoolCapacity;
     ctSettings_.camera.ringFrameCount = 192;
     ctSettings_.camera.baselineRawFramePeriodMs = ctSettings_.rawFramePeriodMs;
@@ -4459,7 +4514,7 @@ void MainWindow::startCtAcquisition()
     ctRestoreLiveAfterFinish_ = cameraLiveRunning_;
     if (cameraLiveRunning_)
     {
-        appendLog(QStringLiteral("Kinetix Live is running; closing it before CT acquisition and will restore it afterwards."));
+        appendLog(QStringLiteral("ORCA Live is running; closing it before CT acquisition and will restore it afterwards."));
         stopCameraLivePreview(false);
     }
 
@@ -4620,7 +4675,7 @@ void MainWindow::startCtAcquisition()
             .arg(activeFramePoolCapacity)
             .arg(capacityGiB, 0, 'f', 1));
     }
-    // The first PVCAM frame can arrive as soon as continuous capture starts.
+    // The first DCAM frame can arrive as soon as continuous capture starts.
     // Start the writer before arming the camera so the direct router never
     // observes a writer that is not yet accepting frames.
     mosaicBeamReport_={};
@@ -5672,7 +5727,7 @@ void MainWindow::finishCtMotorSpeedTableSetup()
         return;
     }
     ctMotorSpeedTablesReady_ = true;
-    appendLog(QStringLiteral("CT motor setup: R/Y speed tables ready; starting Kinetix prepared capture."));
+    appendLog(QStringLiteral("CT motor setup: R/Y speed tables ready; starting ORCA prepared capture."));
     ctPreparedStartedMs_ = QDateTime::currentMSecsSinceEpoch();
     QMetaObject::invokeMethod(cameraWorker_, "beginPreparedCapture", Qt::QueuedConnection,
         Q_ARG(ct::PvcamCaptureSettings, ctSettings_.camera));
@@ -5927,7 +5982,7 @@ void MainWindow::enqueueCtFrame(const CameraFrame& frame)
     materializedFrame.image = materializeCameraFrameImage(frame);
     if (materializedFrame.image.empty())
     {
-        finishCtAcquisition(false, QStringLiteral("Kinetix frame has no image buffer."));
+        finishCtAcquisition(false, QStringLiteral("ORCA frame has no image buffer."));
         return;
     }
     const int frameWidth = materializedFrame.image.cols;
@@ -5973,9 +6028,9 @@ void MainWindow::enqueueCtFrame(const CameraFrame& frame)
     if (mosaicFormalMode_) {
         item.captureTimeMs=frame.timestampMs>0 ? frame.timestampMs : QDateTime::currentMSecsSinceEpoch();
         item.rawIndex=frame.frameIndex;
-        // PVCAM prepared exposures currently supply only a software index.
-        // Do not turn the default zero into an apparent device frame number.
-        if (frame.deviceFrameNumber>0) item.deviceNumber=frame.deviceFrameNumber;
+        // DCAM numbers the first frame from zero. Simulators may have no stamp.
+        if (frame.deviceFrameNumber > 0 || frame.timingSource == "dcam_camera_timestamp")
+            item.deviceNumber = frame.deviceFrameNumber;
     }
     item.bufferLease = materializedFrame.bufferLease;
     item.width = materializedFrame.width;
@@ -5998,8 +6053,8 @@ void MainWindow::enqueueCtFrame(const CameraFrame& frame)
         QJsonObject corFrame;
         corFrame["RAW_FRAME_INDEX"] = static_cast<double>(frame.frameIndex);
         corFrame["DEVICE_FRAME_NUMBER"] = static_cast<double>(frame.deviceFrameNumber);
-        corFrame["BOF_TIMESTAMP_NS"] = static_cast<double>(frame.bofTimestampNs);
-        corFrame["EOF_TIMESTAMP_NS"] = static_cast<double>(frame.eofTimestampNs);
+        corFrame["BOF_TIMESTAMP_NS"] = frame.bofTimestampNs;
+        corFrame["EOF_TIMESTAMP_NS"] = frame.eofTimestampNs;
         corFrame["TIMING_SOURCE"] = frame.timingSource;
         corFrame["FRAME_INDEX"] = frame.logicalIndex;
         corFrame["LOGICAL_INDEX"] = frame.logicalIndex;
@@ -6054,8 +6109,8 @@ void MainWindow::enqueueCtFrame(const CameraFrame& frame)
         QJsonObject flyFrame;
         flyFrame["RAW_FRAME_INDEX"] = static_cast<double>(frame.frameIndex);
         flyFrame["DEVICE_FRAME_NUMBER"] = static_cast<double>(frame.deviceFrameNumber);
-        flyFrame["BOF_TIMESTAMP_NS"] = static_cast<double>(frame.bofTimestampNs);
-        flyFrame["EOF_TIMESTAMP_NS"] = static_cast<double>(frame.eofTimestampNs);
+        flyFrame["BOF_TIMESTAMP_NS"] = frame.bofTimestampNs;
+        flyFrame["EOF_TIMESTAMP_NS"] = frame.eofTimestampNs;
         flyFrame["TIMING_SOURCE"] = frame.timingSource;
         flyFrame["FRAME_INDEX"] = frame.logicalIndex >= 0 ? static_cast<double>(frame.logicalIndex) : static_cast<double>(logicalIndex);
         flyFrame["LOGICAL_INDEX"] = logicalIndex;
@@ -6085,8 +6140,8 @@ void MainWindow::enqueueCtFrame(const CameraFrame& frame)
         QJsonObject frameObj;
         frameObj["RAW_FRAME_INDEX"] = static_cast<double>(frame.frameIndex);
         frameObj["DEVICE_FRAME_NUMBER"] = static_cast<double>(frame.deviceFrameNumber);
-        frameObj["BOF_TIMESTAMP_NS"] = static_cast<double>(frame.bofTimestampNs);
-        frameObj["EOF_TIMESTAMP_NS"] = static_cast<double>(frame.eofTimestampNs);
+        frameObj["BOF_TIMESTAMP_NS"] = frame.bofTimestampNs;
+        frameObj["EOF_TIMESTAMP_NS"] = frame.eofTimestampNs;
         frameObj["TIMING_SOURCE"] = frame.timingSource;
         frameObj["FRAME_INDEX"] = frame.logicalIndex >= 0 ? static_cast<double>(frame.logicalIndex) : static_cast<double>(logicalIndex);
         frameObj["LOGICAL_INDEX"] = logicalIndex;
@@ -6171,8 +6226,8 @@ void MainWindow::handleContinuousFrameBatch(const QVector<ContinuousFrameMetadat
             QJsonObject corFrame;
             corFrame["RAW_FRAME_INDEX"] = static_cast<double>(metadata.rawFrameIndex);
             corFrame["DEVICE_FRAME_NUMBER"] = static_cast<double>(metadata.deviceFrameNumber);
-            corFrame["BOF_TIMESTAMP_NS"] = static_cast<double>(metadata.bofTimestampNs);
-            corFrame["EOF_TIMESTAMP_NS"] = static_cast<double>(metadata.eofTimestampNs);
+            corFrame["BOF_TIMESTAMP_NS"] = metadata.bofTimestampNs;
+            corFrame["EOF_TIMESTAMP_NS"] = metadata.eofTimestampNs;
             corFrame["TIMING_SOURCE"] = metadata.timingSource;
             corFrame["FRAME_INDEX"] = metadata.logicalIndex;
             corFrame["LOGICAL_INDEX"] = metadata.logicalIndex;
@@ -6194,8 +6249,8 @@ void MainWindow::handleContinuousFrameBatch(const QVector<ContinuousFrameMetadat
             QJsonObject flyFrame;
             flyFrame["RAW_FRAME_INDEX"] = static_cast<double>(metadata.rawFrameIndex);
             flyFrame["DEVICE_FRAME_NUMBER"] = static_cast<double>(metadata.deviceFrameNumber);
-            flyFrame["BOF_TIMESTAMP_NS"] = static_cast<double>(metadata.bofTimestampNs);
-            flyFrame["EOF_TIMESTAMP_NS"] = static_cast<double>(metadata.eofTimestampNs);
+            flyFrame["BOF_TIMESTAMP_NS"] = metadata.bofTimestampNs;
+            flyFrame["EOF_TIMESTAMP_NS"] = metadata.eofTimestampNs;
             flyFrame["TIMING_SOURCE"] = metadata.timingSource;
             flyFrame["FRAME_INDEX"] = metadata.logicalIndex;
             flyFrame["LOGICAL_INDEX"] = logicalIndex;
@@ -6211,8 +6266,8 @@ void MainWindow::handleContinuousFrameBatch(const QVector<ContinuousFrameMetadat
             QJsonObject frameObj;
             frameObj["RAW_FRAME_INDEX"] = static_cast<double>(metadata.rawFrameIndex);
             frameObj["DEVICE_FRAME_NUMBER"] = static_cast<double>(metadata.deviceFrameNumber);
-            frameObj["BOF_TIMESTAMP_NS"] = static_cast<double>(metadata.bofTimestampNs);
-            frameObj["EOF_TIMESTAMP_NS"] = static_cast<double>(metadata.eofTimestampNs);
+            frameObj["BOF_TIMESTAMP_NS"] = metadata.bofTimestampNs;
+            frameObj["EOF_TIMESTAMP_NS"] = metadata.eofTimestampNs;
             frameObj["TIMING_SOURCE"] = metadata.timingSource;
             frameObj["FRAME_INDEX"] = metadata.logicalIndex;
             frameObj["LOGICAL_INDEX"] = metadata.logicalIndex;
@@ -6527,7 +6582,7 @@ void MainWindow::writeCtManifest(bool completed, const QString& errorMessage)
     acq["FORMAL_PROJECTION_RANGE"] = QStringLiteral("[begin, begin+180)");
     acq["CONTINUOUS_KEPT_FRAME_COUNT"] = ctSettings_.mode == CtAcquisitionMode::FlyScan
         ? ctSettings_.projectionCount + (ctSettings_.autoCor ? 1 : 0)
-        : 0;
+        : (ctSettings_.mode == CtAcquisitionMode::TimeSeries2D ? ctSettings_.projectionCount : 0);
     root["ACQUISITION"] = acq;
     root["CAMERA"] = pvcamSettingsToJson(ctSettings_.camera);
     if (ctSettings_.mode == CtAcquisitionMode::FlyScan
@@ -6536,6 +6591,7 @@ void MainWindow::writeCtManifest(bool completed, const QString& errorMessage)
         QJsonObject calibration;
         calibration["STATUS"] = timingCalibrationResult_.ok ? QStringLiteral("ready") : QStringLiteral("invalid");
         calibration["SOURCE"] = timingCalibrationResult_.timingSource;
+        calibration["ACTUAL_EXPOSURE_MS"] = timingCalibrationResult_.exposureMs;
         calibration["METADATA_VERSION"] = timingCalibrationResult_.metadataVersion;
         calibration["SAMPLE_COUNT"] = timingCalibrationResult_.analysis.sampleCount;
         calibration["FIRST_DEVICE_FRAME"] = static_cast<double>(timingCalibrationResult_.analysis.firstFrameNumber);
@@ -7856,7 +7912,7 @@ void MainWindow::configureMotorAxes()
 
 void MainWindow::requestMotorConnect()
 {
-    appendLog(QStringLiteral("BL13HB OFFLINE: motor connections disabled."));
+    appendLog(QStringLiteral("BL13HB: motor connections disabled."));
 }
 
 void MainWindow::updateMotorAxisPosition(int axis, qint64 positionPulse, const QString& statusRaw)
@@ -8207,6 +8263,10 @@ void MainWindow::shutdownWorkers()
         return;
     }
     shuttingDown_ = true;
+#ifdef CT_HAS_DCAM
+    if (cameraWorker_) cameraWorker_->requestShutdown();
+#endif
+    if (cameraSnapThread_.joinable()) cameraSnapThread_.join();
     mosaicCheckCancel_.store(true);
     if (mosaicCheckThread_.joinable()) mosaicCheckThread_.join();
     if (mosaicPairStop_) mosaicPairStop_->store(true);
@@ -8237,30 +8297,7 @@ void MainWindow::shutdownWorkers()
         ctReplayThread_.wait(3000);
     }
 
-    if (ctWriter_)
-    {
-        writeStartupTrace(QStringLiteral("shutdownWorkers ctWriter begin"));
-        disconnect(ctWriter_, nullptr, this, nullptr);
-        CtTiffWriter* writer = ctWriter_;
-        QThread* guiThread = thread();
-        QMetaObject::invokeMethod(writer, [writer]() {
-            writer->stop();
-        }, Qt::BlockingQueuedConnection);
-        QMetaObject::invokeMethod(writer, [writer, guiThread]() {
-            writer->moveToThread(guiThread);
-        }, Qt::BlockingQueuedConnection);
-        ctWriter_ = nullptr;
-        ctWriterThread_.quit();
-        ctWriterThread_.wait(3000);
-        delete writer;
-        writeStartupTrace(QStringLiteral("shutdownWorkers ctWriter done"));
-    }
-    else
-    {
-        ctWriterThread_.quit();
-        ctWriterThread_.wait(3000);
-    }
-
+    // The continuous camera sink can enqueue directly. Drain it before deleting the writer.
     if (cameraWorker_)
     {
         writeStartupTrace(QStringLiteral("shutdownWorkers camera begin"));
@@ -8284,6 +8321,30 @@ void MainWindow::shutdownWorkers()
     {
         cameraThread_.quit();
         cameraThread_.wait(7000);
+    }
+
+    if (ctWriter_)
+    {
+        writeStartupTrace(QStringLiteral("shutdownWorkers ctWriter begin"));
+        disconnect(ctWriter_, nullptr, this, nullptr);
+        CtTiffWriter* writer = ctWriter_;
+        QThread* guiThread = thread();
+        QMetaObject::invokeMethod(writer, [writer]() {
+            writer->stop();
+        }, Qt::BlockingQueuedConnection);
+        QMetaObject::invokeMethod(writer, [writer, guiThread]() {
+            writer->moveToThread(guiThread);
+        }, Qt::BlockingQueuedConnection);
+        ctWriter_ = nullptr;
+        ctWriterThread_.quit();
+        ctWriterThread_.wait(3000);
+        delete writer;
+        writeStartupTrace(QStringLiteral("shutdownWorkers ctWriter done"));
+    }
+    else
+    {
+        ctWriterThread_.quit();
+        ctWriterThread_.wait(3000);
     }
 
     if (kohzuController_)

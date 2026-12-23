@@ -10,8 +10,8 @@ namespace ct
 
 struct TimingProfileKey
 {
-    QString cameraIdentity = QStringLiteral("Kinetix/PVCAM");
-    QString readoutMode = QStringLiteral("16-bit Dynamic Range");
+    QString cameraIdentity = QStringLiteral("Hamamatsu C13440-20CU/DCAM");
+    QString readoutMode = QStringLiteral("DCAM MONO16 slow scan");
     QString triggerMode = QStringLiteral("internal_timed");
     int binningX = 1;
     int binningY = 1;
@@ -33,6 +33,7 @@ struct TimingProfile
     int bitDepth = 0;
     int metadataVersion = 0;
     QString timingSource;
+    double actualExposureMs = 0.0;
     QString readoutPort;
     QString readoutSpeed;
     QString gain;

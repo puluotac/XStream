@@ -36,6 +36,16 @@ void writeStartupTrace(const QString& text)
 int main(int argc, char* argv[])
 {
     QApplication app(argc, argv);
+#ifdef CT_HAS_DCAM
+    // Only an explicit test invocation with a fresh output directory may
+    // open the camera automatically. Normal launch and CTest stay passive.
+    const bool dcamTest = argc == 3 && app.arguments().at(1) == "--dcam-ui-test";
+    if (dcamTest) {
+        const auto dest = app.arguments().at(2);
+        if (!QDir::isAbsolutePath(dest) || QFile::exists(dest) || !QDir().mkpath(dest)) return 20;
+        qputenv("CT_UI_SMOKE", dest.toUtf8());
+    }
+#endif
     ct::InputWheelGuard inputWheelGuard;
     app.installEventFilter(&inputWheelGuard);
     writeStartupTrace(QStringLiteral("main enter; QApplication constructed"));
@@ -44,6 +54,11 @@ int main(int argc, char* argv[])
     auto window = std::make_unique<ct::MainWindow>();
     writeStartupTrace(QStringLiteral("MainWindow constructed; showing"));
     window->show();
+#ifdef CT_HAS_DCAM
+    if (dcamTest)
+        window->runDcamUiSmoke(app.arguments().at(2));
+    else
+#endif
     if (qEnvironmentVariableIsSet("CT_UI_SMOKE"))
     {
         QTimer::singleShot(300, window.get(), [&]() {

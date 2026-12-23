@@ -55,6 +55,9 @@ class MainWindow : public QMainWindow
 public:
     explicit MainWindow(QWidget* parent = nullptr);
     ~MainWindow() override;
+#ifdef CT_HAS_DCAM
+    void runDcamUiSmoke(const QString& path);
+#endif
     void runProjectionPreviewSmoke();
     void runMosaicAcquisitionSmoke();
     void runResumeAcquisitionSmoke();
@@ -94,6 +97,7 @@ private:
     void snapCameraFrame();
     void toggleCameraLivePreview();
     void stopCameraLivePreview(bool restartAfterStop = false);
+    void normalizeCameraRoi();
     void applyCameraRoi();
     void resetCameraRoiFullFrame();
     void updateCameraFrame(const CameraFrame& frame);
@@ -352,6 +356,7 @@ private:
     qint64 cameraWarmOpenCompletedMs_ = 0;
     bool reconStartDeferredForCameraWarmOpen_ = false;
     bool cameraSnapSaveInProgress_ = false;
+    std::thread cameraSnapThread_;
     bool ctRunning_ = false;
     bool ctStopRequested_ = false;
     bool ctWaitingForFrame_ = false;

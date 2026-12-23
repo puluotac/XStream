@@ -5,6 +5,7 @@
 #include "core/acq/FrameBufferPool.h"
 #include "hardware/camera/BoundedFrameQueue.h"
 #include "hardware/camera/CameraFrame.h"
+#include "hardware/camera/CameraDefaults.h"
 
 #include <QObject>
 #include <QVector>
@@ -32,14 +33,14 @@ struct PvcamCaptureSettings
     PvcamExposureUnit exposureUnit = PvcamExposureUnit::Milliseconds;
     int roiX = 0;
     int roiY = 0;
-    int roiWidth = 3200;
-    int roiHeight = 3200;
+    int roiWidth = camera::extent;
+    int roiHeight = camera::extent;
     int queueCapacity = 256;
     bool saveRaw = false;
     bool previewOnly = false;
     bool enqueueFrames = true;
     QString outputDir;
-    QString filePrefix = QStringLiteral("kinetix_frame_");
+    QString filePrefix = QStringLiteral("orca_frame_");
     int filePadding = 6;
     QString singleFramePath;
     qint64 previewIntervalMs = 33;
@@ -63,8 +64,8 @@ struct PvcamTimingCalibrationSettings
     PvcamExposureUnit exposureUnit = PvcamExposureUnit::Milliseconds;
     int roiX = 0;
     int roiY = 0;
-    int roiWidth = 3200;
-    int roiHeight = 3200;
+    int roiWidth = camera::extent;
+    int roiHeight = camera::extent;
     int warmupFrames = 3;
     int sampleFrames = 10;
     int ringFrameCount = 64;
@@ -101,7 +102,16 @@ class PvcamCameraWorker : public QObject
 
 public:
     explicit PvcamCameraWorker(QObject* parent = nullptr);
+#ifdef CT_HAS_DCAM
+    ~PvcamCameraWorker() override;
+    // Called before queueing work: a quick Close must not be lost during open.
+    void prepareLiveRequest() { stopRequested_.store(false); }
+    void requestShutdown() { shuttingDown_.store(true); stopRequested_.store(true); }
+    void requestLiveRestart() { restarting_.store(true); stopRequested_.store(true); }
+    void previewConsumed() { previewPending_.store(false); }
+#else
     ~PvcamCameraWorker() override = default;
+#endif
 
 public slots:
     void warmOpen();
@@ -134,8 +144,16 @@ signals:
     void continuousTimingStatsChanged(const ct::ContinuousTimingStats& stats);
 
 private:
+#ifdef CT_HAS_DCAM
+    std::unique_ptr<class DcamSession> preparedSession_;
+    std::unique_ptr<DcamSession> restartSession_;
+    std::atomic_bool shuttingDown_ { false };
+    std::atomic_bool restarting_ { false };
+    std::atomic_bool previewPending_ { false };
+#else
     void openCameraIfNeeded();
     void closeCamera();
+#endif
     bool ensureFramePool(qsizetype frameBytes, int capacity, QString* errorMessage);
 
     std::shared_ptr<BoundedFrameQueue> queue_;

@@ -1,4 +1,4 @@
-﻿cmake_minimum_required(VERSION 3.26)
+cmake_minimum_required(VERSION 3.26)
 
 project(ct_workstation VERSION 0.1.0 LANGUAGES CXX CUDA)
 
@@ -23,9 +23,26 @@ find_package(Qt6 6.6 REQUIRED COMPONENTS Core Gui Widgets Network)
 find_package(OpenCV REQUIRED)
 find_package(CUDAToolkit REQUIRED)
 
-# BL13HB currently builds the offline application, even on hosts with PVCAM.
+# Keep offline builds independent of the licensed DCAM SDK and runtime.
 set(PVCAM_FOUND OFF)
-message(STATUS "BL13HB OFFLINE ONLY: no PVCAM and no hardware connections")
+set(DCAM_SDK_ROOT "" CACHE PATH "DCAM-SDK4 directory containing inc/ and lib/win64/")
+if(DCAM_SDK_ROOT)
+    if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+        message(FATAL_ERROR "BL13HB DCAM requires 64-bit Windows")
+    endif()
+    foreach(part inc/dcamapi4.h inc/dcamprop.h lib/win64/dcamapi.lib)
+        if(NOT EXISTS "${DCAM_SDK_ROOT}/${part}")
+            message(FATAL_ERROR "Missing DCAM-SDK4 file: ${part}")
+        endif()
+    endforeach()
+    set(BL13HB_VARIANT "DCAM")
+    set(CAMERA_WORKER src/hardware/camera/DcamCameraWorker.cpp)
+    message(STATUS "BL13HB DCAM: ORCA-Flash4.0 V3, motor connections disabled")
+else()
+    set(BL13HB_VARIANT "offline")
+    set(CAMERA_WORKER src/hardware/camera/PvcamCameraWorker.cpp)
+    message(STATUS "BL13HB OFFLINE ONLY: no PVCAM and no hardware connections")
+endif()
 
 qt_standard_project_setup()
 
@@ -142,7 +159,7 @@ add_library(ct_workstation_core STATIC
     src/hardware/camera/BoundedFrameQueue.cpp
     src/hardware/camera/CameraFrame.h
     src/hardware/camera/PvcamCameraWorker.h
-    src/hardware/camera/PvcamCameraWorker.cpp
+    ${CAMERA_WORKER}
     src/hardware/kohzu/KohzuController.h
     src/hardware/kohzu/KohzuController.cpp
     src/core/preprocess/FbpFilter1D.h
@@ -181,6 +198,12 @@ target_link_libraries(ct_workstation_core
         ct_workstation_cuda
 )
 
+if(DCAM_SDK_ROOT)
+    target_compile_definitions(ct_workstation_core PUBLIC CT_HAS_DCAM)
+    target_include_directories(ct_workstation_core PRIVATE "${DCAM_SDK_ROOT}/inc")
+    target_link_libraries(ct_workstation_core PRIVATE "${DCAM_SDK_ROOT}/lib/win64/dcamapi.lib")
+endif()
+
 if (PVCAM_FOUND)
     target_compile_definitions(ct_workstation_core
         PUBLIC
@@ -194,6 +217,12 @@ if (PVCAM_FOUND)
         PUBLIC
             "${PVCAM_LIBRARY}"
     )
+endif()
+
+if(DCAM_SDK_ROOT)
+    # Opt-in only. Ordinary CTest runs must never touch a physical camera.
+    add_executable(ct_dcam_camera_test EXCLUDE_FROM_ALL tests/dcam_camera_test.cpp)
+    target_link_libraries(ct_dcam_camera_test PRIVATE ct_workstation_core Qt6::Core)
 endif()
 
 qt_add_executable(ct_workstation_app
@@ -211,6 +240,10 @@ qt_add_executable(ct_workstation_app
     src/ui/ZoomPanImageView.cpp
 )
 
+if(DCAM_SDK_ROOT)
+    target_sources(ct_workstation_app PRIVATE tests/dcam_ui_smoke.cpp)
+endif()
+
 # Identify the BL13HB checkout without inheriting a BL16U2 release tag.
 execute_process(COMMAND git describe --always --dirty "--exclude=*" --abbrev=12
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -220,7 +253,7 @@ if(CT_SOURCE_REVISION STREQUAL "")
 endif()
 target_compile_definitions(ct_workstation_app
     PRIVATE
-        CT_STREAM_VERSION=\"${PROJECT_VERSION}+BL13HB-offline-${CT_SOURCE_REVISION}\"
+        CT_STREAM_VERSION=\"${PROJECT_VERSION}+BL13HB-${BL13HB_VARIANT}-${CT_SOURCE_REVISION}\"
 )
 
 target_link_libraries(ct_workstation_app
@@ -365,7 +398,7 @@ if (PVCAM_FOUND)
             "${PVCAM_LIBRARY}"
             ${OpenCV_LIBS}
     )
-else()
+elseif(NOT DCAM_SDK_ROOT)
     message(STATUS "BL13HB offline build: camera utilities omitted")
 endif()
 
@@ -382,7 +415,8 @@ target_link_libraries(ct_mosaic_fly_tests PRIVATE ct_workstation_core Qt6::Core)
 add_test(NAME ct_mosaic_fly_tests COMMAND ct_mosaic_fly_tests)
 set_tests_properties(ct_mosaic_fly_tests PROPERTIES TIMEOUT 90)
 
-set(CT_APP_OUTPUT_NAME "XStream_BL13HB_OFFLINE")
+string(TOUPPER "${BL13HB_VARIANT}" BL13HB_SUFFIX)
+set(CT_APP_OUTPUT_NAME "XStream_BL13HB_${BL13HB_SUFFIX}")
 set_target_properties(ct_workstation_app PROPERTIES OUTPUT_NAME "${CT_APP_OUTPUT_NAME}")
 
 add_executable(ct_projection_preview_tests tests/projection_preview_tests.cpp)

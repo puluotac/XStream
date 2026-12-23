@@ -98,6 +98,7 @@ QJsonObject profileToJson(const TimingProfile& profile)
     object["BIT_DEPTH"] = profile.bitDepth;
     object["METADATA_VERSION"] = profile.metadataVersion;
     object["TIMING_SOURCE"] = profile.timingSource;
+    object["ACTUAL_EXPOSURE_MS"] = profile.actualExposureMs;
     object["READOUT_PORT"] = profile.readoutPort;
     object["READOUT_SPEED"] = profile.readoutSpeed;
     object["GAIN"] = profile.gain;
@@ -131,6 +132,7 @@ bool profileFromJson(const QJsonObject& object, TimingProfile* profile)
     result.bitDepth = object.value("BIT_DEPTH").toInt();
     result.metadataVersion = object.value("METADATA_VERSION").toInt();
     result.timingSource = object.value("TIMING_SOURCE").toString();
+    result.actualExposureMs = object.value("ACTUAL_EXPOSURE_MS").toDouble();
     result.readoutPort = object.value("READOUT_PORT").toString();
     result.readoutSpeed = object.value("READOUT_SPEED").toString();
     result.gain = object.value("GAIN").toString();

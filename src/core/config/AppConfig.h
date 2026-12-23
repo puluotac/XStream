@@ -1,5 +1,7 @@
 #pragma once
 
+#include "hardware/camera/CameraDefaults.h"
+
 #include "core/stitch/Mosaic.h"
 #include <QJsonObject>
 #include <QMap>
@@ -121,12 +123,12 @@ struct CameraUiConfig
     QString exposureUnit = "ms";
     int roiX = 0;
     int roiY = 0;
-    int roiWidth = 3200;
-    int roiHeight = 3200;
-    QString snapPrefix = "kinetix_frame_";
+    int roiWidth = camera::extent;
+    int roiHeight = camera::extent;
+    QString snapPrefix = "orca_frame_";
     int snapPadding = 6;
     int snapIndex = 0;
-    QString saveDir = "E:/2026_Chun/2026_06_09/pvcam_capture_test";
+    QString saveDir = camera::defaultDirectory();
 };
 
 struct CtAcquisitionUiConfig
