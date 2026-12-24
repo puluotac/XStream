@@ -10,6 +10,9 @@
 #include <QTimer>
 #include <QTabWidget>
 #include <QPushButton>
+#include <QLabel>
+#include <QLineEdit>
+#include "core/acq/GratingLink.h"
 
 #include <opencv2/core.hpp>
 
@@ -41,7 +44,8 @@ int main(int argc, char* argv[])
     // open the camera automatically. Normal launch and CTest stay passive.
     const bool longTest = argc == 3 && app.arguments().at(1) == "--dcam-ui-test-1080";
     const bool dcamTest = longTest || (argc == 3 && app.arguments().at(1) == "--dcam-ui-test");
-    if (dcamTest) {
+    const bool gratingTest = argc == 3 && app.arguments().at(1) == "--grating-check";
+    if (dcamTest || gratingTest) {
         const auto dest = app.arguments().at(2);
         if (!QDir::isAbsolutePath(dest) || QFile::exists(dest) || !QDir().mkpath(dest)) return 20;
         qputenv("CT_UI_SMOKE", dest.toUtf8());
@@ -56,7 +60,64 @@ int main(int argc, char* argv[])
     writeStartupTrace(QStringLiteral("MainWindow constructed; showing"));
     window->show();
 #ifdef CT_HAS_DCAM
-    if (dcamTest)
+    if (argc == 3 && app.arguments().at(1) == "--s5-ui-check")
+    {
+        const auto out = app.arguments().at(2);
+        if (!QDir::isAbsolutePath(out) || QFile::exists(out) || !QDir().mkpath(out)) return 24;
+        QTimer::singleShot(8000, window.get(), [&,out] {
+            auto* bank = window->findChild<QPushButton*>("motorBankS5");
+            auto* status = window->findChild<QLabel*>("s7Status");
+            auto* panel = window->findChild<QWidget*>("s5Axes");
+            if (!bank || !status || !panel) { app.exit(25); return; }
+            bank->click();
+            const bool selected = panel->isVisible() && status->text().startsWith("Motion enabled")
+                && status->text().contains("5/5") && status->text().contains("S5");
+            const bool labels = window->findChild<QLabel*>("S5_R") && window->findChild<QLabel*>("S5_U")
+                && window->findChild<QLabel*>("S5_V") && window->findChild<QLabel*>("S5_Z")
+                && window->findChild<QLabel*>("S5_Y");
+            const bool saved = panel->grab().save(out + "/s5-motors.png");
+            app.exit(selected && labels && saved ? 0 : 26);
+        });
+    }
+    // Explicit commissioning check. Read only, no camera startup.
+    else if (argc == 3 && app.arguments().at(1) == "--s7-check")
+    {
+        const auto out = app.arguments().at(2);
+        if (!QDir::isAbsolutePath(out) || QFile::exists(out) || !QDir().mkpath(out)) return 21;
+        auto* connect = window->findChild<QPushButton*>("s7Connect");
+        auto* status = window->findChild<QLabel*>("s7Status");
+        auto* panel = window->findChild<QWidget*>("s7Axes");
+        auto* speed = window->findChild<QPushButton*>("s7Speed");
+        if (!connect || !status || !panel || !speed) return 22;
+        QTimer::singleShot(8000, window.get(), [&,out,panel,status,speed] {
+            const bool motionEnabled = status->text().startsWith("Motion enabled") && status->text().contains("7/7");
+            bool pass = motionEnabled && panel->grab().save(out + "/motion.png")
+                && window->findChild<QWidget*>("s7Connection")->grab().save(out + "/connection.png");
+            for (const auto* button : panel->findChildren<QPushButton*>())
+                if (button != speed && !button->isEnabled()) pass = false;
+            speed->click();
+            pass = panel->grab().save(out + "/speed.png") && pass;
+            app.exit(pass ? 0 : 23);
+        });
+    }
+    else if (gratingTest) {
+        const auto dest = app.arguments().at(2);
+        auto* link = window->findChild<ct::GratingLink*>();
+        auto* button = window->findChild<QPushButton*>("gratingLink");
+        auto* dir = window->findChild<QLineEdit*>("snapDirectory");
+        if (!link || !button || !dir) return 31;
+        QObject::connect(link, &ct::GratingLink::finished, window.get(), [&,dest](bool ok,const QString&) {
+            QTimer::singleShot(500, window.get(), [&,ok,dest] {
+                window->grab().save(dest + "/result.png");
+                app.exit(ok ? 0 : 32);
+            });
+        });
+        dir->setText(dest);
+        button->click();
+        if (!link->serverPort()) return 33;
+        QTimer::singleShot(180000, window.get(), [link] { link->cancel("Check timeout"); });
+    }
+    else if (dcamTest)
         window->runDcamUiSmoke(app.arguments().at(2), longTest);
     else
 #endif

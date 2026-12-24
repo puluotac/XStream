@@ -4,7 +4,7 @@
 
 采集和重建记录中的 `SOFTWARE_VERSION` 包含 `BL13HB-offline` 和配置时的 Git 提交号。切换提交后重新运行 CMake 配置。存在未提交的已跟踪文件改动时，版本号带 `-dirty`。缺少 Git 或提交历史时显示 `unknown`。
 
-- 本分支移除自动电机连接和真实 PVCAM 链接，修正了无 PVCAM 编译时的 exposureMilliseconds 作用域。Kohzu 控制器只接受指定协议测试进程的本机回环模拟器。界面仍能看到旧相机和电机控件，不能用它采集。
+- 本分支默认自动连接已核验的 BL13HB ARIES；真实 PVCAM 链接，修正了无 PVCAM 编译时的 exposureMilliseconds 作用域。Kohzu 控制器只接受指定协议测试进程的本机回环模拟器。界面仍能看到旧相机和电机控件，不能用它采集。
 - 滨松 ORCA-Flash4.0 V3 已完成独立 DCAM 枚举，离线构建不依赖 DCAM。相机接入 XStream 和运动控制器适配需分别验证，详见[现场差异](README.md#现场差异)。
 - 源端 Windows 10 x64 上实测通过 15 项 CTest，包括步进和飞扫模拟、掉光恢复、CUDA 重建、去环与三维拼接。目标机须单独验收。CUDA 13.2.1、VS 2022 v143、CMake 4.2.1、Qt 6.10.1 MSVC x64、Ninja 1.12.1、OpenCV 4.12 为本轮基线。BL13HB RTX 5000 Ada 对应 SM 8.9。
 - 硬盘目录 `BL13HB_Offline_Kit` 大文件不上传 Git。先核对包内摘要。按需要用 02_MSVC/VS2022 中的微软官方布局进行离线安装，参数 `--noWeb`，选择 C++ 工具、x64 MSVC 和 Windows SDK 22621。若本机已有兼容环境先复用。使用 01_Tools 中的 CUDA 本地安装程序，保留已验收的驱动，选择开发工具和 cuFFT。遵循本机软件安装、授权和重启流程。03_Camera_reference 本轮不安装。

@@ -1,8 +1,12 @@
+#include "hardware/kohzu/S7Axes.h"
+#include "hardware/kohzu/S5Axes.h"
+#include <QMessageBox>
 #include "core/io/ReconstructionRecord.h"
 #include "ui/MainWindow.h"
 
 #include "core/common/PreviewSliceRenderer.h"
 #include "core/io/ImageFileIo.h"
+#include "core/acq/GratingLink.h"
 #include "ui/ContrastHistogramWidget.h"
 #include "ui/ZoomPanImageView.h"
 
@@ -75,16 +79,9 @@ namespace
 constexpr int kMotorSpeedColumnsLeftOffset = 70 + 78 + 34 + 8;
 constexpr int kMotorSpeedColumnWidth = 92;
 constexpr int kMotorSpeedColumnSpacing = 4;
-constexpr int kMotorManualSpeedTable = 8;
-constexpr int kCtStepSpeedTable = kMotorManualSpeedTable;
-// Kohzu table slots are mutable profiles, not permanently assigned "step" or
-// "fly" modes.  A fly acquisition therefore uses the same slot in two
-// phases: the normal positioning profile is loaded for the initial/lead
-// moves, then the slot is rewritten with the constant-speed profile immediately
-// before the formal sweep.  Keeping these names separate makes that hand-off
-// explicit and prevents the slow scan profile from being used for a several-
-// hundred-degree lead move.
-constexpr int kCtFlySpeedTable = kMotorManualSpeedTable;
+constexpr int kMotorManualSpeedTable = s7::table;
+constexpr int kCtStepSpeedTable = s7::table;
+constexpr int kCtFlySpeedTable = s7::table;
 constexpr int kKohzuSpeedPattern = 2;
 constexpr qint64 kReconQueueCameraSettleMs = 1000;
 constexpr int kPreviewClipCheckMaxSamples = 4096;
@@ -296,36 +293,6 @@ QComboBox* makeCombo(QWidget* parent)
     auto* combo = new QComboBox(parent);
     return combo;
 }
-
-struct MotorAxisDefinition
-{
-    const char* name;
-    const char* function;
-    const char* model;
-    int axis;
-    const char* channel;
-    const char* unit;
-    double pulsePerUnit;
-    double defaultStep;
-    double maxStep;
-    double softMin;
-    double softMax;
-    double defaultBaseSpeed;
-    double defaultSpeed;
-    double defaultAccel;
-};
-
-const MotorAxisDefinition kMotorAxes[] = {
-    { "X90", "parallel sample trim", "XA04A-R102", 16, "CH8-2", "um", 2.0, 10.0, 500.0, -5000.0, 5000.0, 400.0, 2000.0, 0.5 },
-    { "X0", "vertical sample trim", "XA04A-R102", 15, "CH8-1", "um", 2.0, 10.0, 500.0, -5000.0, 5000.0, 400.0, 2000.0, 0.5 },
-    { "R", "CT rotation", "RA10A-W01", 17, "CH9-1", "deg", 20000.0, 0.01, 1.0, -800.0, 800.0, 2.0, 15.0, 1.5 },
-    { "U", "goniometer vertical beam", "SA10A-RM01", 1, "CH1-1", "deg", 1190.4761904762, 0.001, 0.1, -5.0, 4.0, 0.8, 0.8, 0.5 },
-    { "V", "goniometer parallel beam", "SA10A-RB01", 2, "CH1-2", "deg", 1492.5373134328, 0.001, 0.1, -5.0, 4.0, 0.8, 0.8, 0.5 },
-    { "Z", "sample height", "ZA16A-32F01", 18, "CH9-2", "um", 10.0, 1.0, 100.0, -25000.0, 25000.0, 160.0, 800.0, 0.5 },
-    { "Y", "large horizontal stage", "XA16F-L2101", 3, "CH2-1", "um", 0.2, 10.0, 1000.0, -100000.0, 50000.0, 200.0, 2000.0, 0.5 },
-    { "Det_OT2_Z", "ORCA detector vertical lift", "ZA16A-32F01", 22, "CH11-2", "um", 10.0, 1.0, 100.0, -25000.0, 25000.0, 100.0, 500.0, 0.5 },
-    { "Det_OT2_Y", "ORCA detector horizontal travel", "XA16F-L2301", 9, "CH5-1", "um", 0.2, 10.0, 1000.0, -152000.0, 152000.0, 100.0, 500.0, 0.5 },
-};
 
 QString motorDisplayUnit(const QString& unit)
 {
@@ -943,7 +910,7 @@ MainWindow::MainWindow(QWidget* parent)
 {
     writeStartupTrace(QStringLiteral("MainWindow ctor begin"));
 #ifdef CT_HAS_DCAM
-    setWindowTitle(QStringLiteral("XStream BL13HB CT16 | Hamamatsu ORCA-Flash4.0 V3 | Motors offline"));
+    setWindowTitle(QStringLiteral("XStream BL13HB CT16 | Hamamatsu ORCA-Flash4.0 V3 | S7 / ARIES"));
 #else
     setWindowTitle(QStringLiteral("XStream BL13HB OFFLINE | No camera or motor connection"));
 #endif
@@ -1074,6 +1041,19 @@ MainWindow::MainWindow(QWidget* parent)
     cameraForm->addRow(QStringLiteral("Save Dir"), cameraSaveWidget);
     cameraForm->addRow(cameraButtonWidget);
     hardwareLayout->addWidget(cameraGroup);
+#ifdef CT_HAS_DCAM
+    cameraSaveDirEdit_->setObjectName("snapDirectory");
+    auto* linkRow = new QHBoxLayout;
+    gratingButton_ = new QPushButton(QStringLiteral("光栅联动"), hardwareHost);
+    gratingButton_->setObjectName("gratingLink");
+    gratingButton_->setToolTip(QStringLiteral("关闭 Live 后启用，每个到位信号拍一张。取消联动不等同于电机急停。"));
+    gratingStatus_ = new QLabel(QStringLiteral("未启用"), hardwareHost);
+    gratingStatus_->setObjectName("gratingStatus");
+    gratingStatus_->setWordWrap(true);
+    linkRow->addWidget(gratingButton_);
+    linkRow->addWidget(gratingStatus_, 1);
+    hardwareLayout->addLayout(linkRow);
+#endif
 
     auto* motorConnectGroup = new QGroupBox(QStringLiteral("Kohzu ARIES"), hardwareHost);
     auto* motorConnectForm = new QFormLayout(motorConnectGroup);
@@ -1086,8 +1066,73 @@ MainWindow::MainWindow(QWidget* parent)
     motorHostEdit_->hide();
     motorPortSpin_->hide();
     motorConnectionLabel_ = new QLabel(QStringLiteral("Disconnected"), motorConnectGroup);
-    motorConnectionLabel_->hide();
+    motorConnectButton_ = new QPushButton("Connect S7", motorConnectGroup);
+    motorArmButton_ = new QPushButton("Enable motion", motorConnectGroup);
+    motorConnectGroup->setObjectName("s7Connection");
+    motorConnectionLabel_->setObjectName("s7Status");
+    motorConnectButton_->setObjectName("s7Connect");
+    motorConnectButton_->setToolTip("ARIES 1  |  10.30.90.151:12321  |  Table 0");
+    motorConnectForm->addRow(motorConnectButton_, motorConnectionLabel_);
+    motorConnectForm->addRow(motorArmButton_, new QLabel("Verified stored table 0 · software soft limits", motorConnectGroup));
+    auto* motorBankWidget = new QWidget(motorConnectGroup);
+    auto* motorBankLayout = new QHBoxLayout(motorBankWidget);
+    motorBankLayout->setContentsMargins(0, 0, 0, 0);
+    motorS7BankButton_ = new QPushButton(QStringLiteral("S7"), motorBankWidget);
+    motorS5BankButton_ = new QPushButton(QStringLiteral("S5"), motorBankWidget);
+    motorS7BankButton_->setCheckable(true);
+    motorS5BankButton_->setCheckable(true);
+    motorS7BankButton_->setObjectName(QStringLiteral("motorBankS7"));
+    motorS5BankButton_->setObjectName(QStringLiteral("motorBankS5"));
+    motorS7BankButton_->setChecked(true);
+    motorBankLayout->addWidget(motorS7BankButton_);
+    motorBankLayout->addWidget(motorS5BankButton_);
+    motorConnectForm->addRow(QStringLiteral("Motor bank"), motorBankWidget);
+    connect(motorS7BankButton_, &QPushButton::clicked, this, [this]() {
+        if (ctRunning_ || mosaicRunning_ || std::any_of(motorAxes_.cbegin(), motorAxes_.cend(),
+            [](const MotorAxisUi& axis) { return axis.active; })) return;
+        activeMotorBank_ = QStringLiteral("S7");
+        activeMotorAxisKeys_.clear();
+        for (const auto& def : s7::axes) activeMotorAxisKeys_.insert(QString::fromLatin1(def.name));
+        s7AxisGroup_->show(); s5AxisGroup_->hide();
+        motorMotionHeader_ = s7MotorMotionHeader_;
+        motorSpeedHeader_ = s7MotorSpeedHeader_;
+        motorModeButton_ = s7MotorModeButton_;
+        motorStopAllButton_ = s7MotorStopAllButton_;
+        motorS7BankButton_->setChecked(true); motorS5BankButton_->setChecked(false);
+        updateMotorUiEnabled();
+    });
+    connect(motorS5BankButton_, &QPushButton::clicked, this, [this]() {
+        if (ctRunning_ || mosaicRunning_ || std::any_of(motorAxes_.cbegin(), motorAxes_.cend(),
+            [](const MotorAxisUi& axis) { return axis.active; })) return;
+        activeMotorBank_ = QStringLiteral("S5");
+        activeMotorAxisKeys_.clear();
+        for (const auto& def : s5::axes) activeMotorAxisKeys_.insert(QStringLiteral("S5_") + QString::fromLatin1(def.name));
+        s7AxisGroup_->hide(); s5AxisGroup_->show();
+        motorMotionHeader_ = s5MotorMotionHeader_;
+        motorSpeedHeader_ = s5MotorSpeedHeader_;
+        motorModeButton_ = s5MotorModeButton_;
+        motorStopAllButton_ = s5MotorStopAllButton_;
+        motorS7BankButton_->setChecked(false); motorS5BankButton_->setChecked(true);
+        updateMotorUiEnabled();
+    });
+#ifdef CT_HAS_DCAM
+    hardwareLayout->addWidget(motorConnectGroup);
+#else
     motorConnectGroup->hide();
+#endif
+    connect(motorConnectButton_, &QPushButton::clicked, this, &MainWindow::requestMotorConnect);
+    connect(motorArmButton_, &QPushButton::clicked, this, [this] {
+        if (!motorConnected_ || ctRunning_ || mosaicRunning_) return;
+        if (!motorArmed_ && QMessageBox::question(this, "BL13HB / S7",
+            "Confirm the S7 wiring, direction, travel clearance and emergency stop.\n"
+            "Only axes with verified table 0 and entered 13-line MRES are available.\n"
+            "Keep EPICS motion idle. Enable motion for this connection?",
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) return;
+        if (!motorConnected_) return;
+        motorArmed_ = !motorArmed_;
+        QMetaObject::invokeMethod(kohzuController_, "setMotionEnabled", Qt::QueuedConnection, Q_ARG(bool, motorArmed_));
+        updateMotorUiEnabled();
+    });
 
     auto* ctGroup = new QGroupBox(QStringLiteral("Acquisition"), hardwareHost);
     auto* ctForm = new QFormLayout(ctGroup);
@@ -1292,7 +1337,8 @@ MainWindow::MainWindow(QWidget* parent)
     ctForm->addRow(ctButtonWidget);
     hardwareLayout->addWidget(ctGroup);
 
-    auto* axisGroup = new QGroupBox(QStringLiteral("Motor Axes"), hardwareHost);
+    auto* axisGroup = new QGroupBox(QStringLiteral("S7  ·  ARIES  /  Table 0"), hardwareHost);
+    axisGroup->setObjectName("s7Axes");
     auto* axisLayout = new QGridLayout(axisGroup);
     axisLayout->setContentsMargins(8, 8, 8, 8);
     axisLayout->setHorizontalSpacing(4);
@@ -1330,7 +1376,7 @@ MainWindow::MainWindow(QWidget* parent)
     speedHeaderLayout->addWidget(speedHeaderSpacer);
     auto* baseHeader = makeCenteredHeader(QStringLiteral("Start Speed/s"), motorSpeedHeader_);
     auto* speedHeader = makeCenteredHeader(QStringLiteral("Top Speed/s"), motorSpeedHeader_);
-    auto* accelHeader = makeCenteredHeader(QStringLiteral("Accel Time*s"), motorSpeedHeader_);
+    auto* accelHeader = makeCenteredHeader(QStringLiteral("Ramp (s)"), motorSpeedHeader_);
     baseHeader->setFixedWidth(kMotorSpeedColumnWidth);
     speedHeader->setFixedWidth(kMotorSpeedColumnWidth);
     accelHeader->setFixedWidth(kMotorSpeedColumnWidth);
@@ -1342,17 +1388,21 @@ MainWindow::MainWindow(QWidget* parent)
     motorSpeedHeader_->hide();
 
     int axisRow = 1;
-    for (const MotorAxisDefinition& def : kMotorAxes)
+    for (const auto& def : s7::axes)
     {
         MotorAxisUi axisUi;
         axisUi.name = QString::fromLatin1(def.name);
         axisUi.axis = def.axis;
         axisUi.pulsePerUnit = def.pulsePerUnit;
         axisUi.unit = motorDisplayUnit(QString::fromLatin1(def.unit));
-        axisUi.softMin = def.softMin;
-        axisUi.softMax = def.softMax;
+        // Align limits with representable pulses so UI rounding cannot pass
+        // a one-pulse-over-limit target to the controller.
+        axisUi.softMin = std::ceil(def.softMin * def.pulsePerUnit) / def.pulsePerUnit;
+        axisUi.softMax = std::floor(def.softMax * def.pulsePerUnit) / def.pulsePerUnit;
 
-        auto* axisName = new QLabel(axisUi.name, axisGroup);
+        auto* axisName = new QLabel("S7_" + axisUi.name, axisGroup);
+        axisName->setObjectName("S7_" + axisUi.name);
+        if (!def.calibrated) axisName->setStyleSheet("color:#986306;");
         axisName->setToolTip(QStringLiteral("A%1 %2\n%3\n%4\nSoft range: %5 to %6 %7")
             .arg(def.axis)
             .arg(QString::fromLatin1(def.channel))
@@ -1373,28 +1423,44 @@ MainWindow::MainWindow(QWidget* parent)
         axisUi.relativeMinusButton = makeCompactMotorButton(QStringLiteral("-"), axisGroup);
         axisUi.relativeSpin = makeSpin<QDoubleSpinBox>(axisGroup, 0.0, std::abs(def.softMax - def.softMin), def.defaultStep);
         configureMotorSpinBox(axisUi.relativeSpin, 4, 76);
+        const int places = axisUi.unit == "°" ? 4 : (def.axis == 20 ? 2 : 1);
+        axisUi.relativeSpin->setDecimals(places);
         axisUi.relativeSpin->setValue(def.defaultStep);
         axisUi.relativePlusButton = makeCompactMotorButton(QStringLiteral("+"), axisGroup);
         axisUi.absoluteSpin = makeSpin<QDoubleSpinBox>(axisGroup, def.softMin, def.softMax, def.defaultStep);
         configureMotorSpinBox(axisUi.absoluteSpin, 4, 76);
+        axisUi.absoluteSpin->setDecimals(places);
         axisUi.absoluteSpin->setValue(0.0);
         axisUi.goButton = new QPushButton(QStringLiteral("Go"), axisGroup);
         axisUi.goButton->setFixedWidth(40);
         axisUi.speedUnitLabel = new QLabel(axisUi.unit, axisGroup);
         axisUi.speedUnitLabel->setAlignment(Qt::AlignCenter);
         axisUi.speedUnitLabel->setFixedWidth(34);
-        axisUi.baseSpeedSpin = makeSpin<QDoubleSpinBox>(axisGroup, 0.0001, 1000000.0, def.defaultBaseSpeed);
+        axisUi.baseSpeedSpin = makeSpin<QDoubleSpinBox>(axisGroup, 0.0001, 1000000.0, (def.startPps / def.pulsePerUnit));
         configureMotorSpinBox(axisUi.baseSpeedSpin, 4, kMotorSpeedColumnWidth);
-        axisUi.baseSpeedSpin->setValue(def.defaultBaseSpeed);
-        axisUi.baseSpeedSpin->setToolTip(QStringLiteral("Kohzu WTB start speed in %1/s.").arg(axisUi.unit));
-        axisUi.speedSpin = makeSpin<QDoubleSpinBox>(axisGroup, 0.0001, 1000000.0, def.defaultSpeed);
+        axisUi.baseSpeedSpin->setValue((def.startPps / def.pulsePerUnit));
+        axisUi.baseSpeedSpin->setToolTip(QStringLiteral("Stored RTB0 start speed in %1/s.").arg(axisUi.unit));
+        axisUi.speedSpin = makeSpin<QDoubleSpinBox>(axisGroup, 0.0001, 1000000.0, (def.topPps / def.pulsePerUnit));
         configureMotorSpinBox(axisUi.speedSpin, 4, kMotorSpeedColumnWidth);
-        axisUi.speedSpin->setValue(def.defaultSpeed);
-        axisUi.speedSpin->setToolTip(QStringLiteral("Kohzu WTB top speed in %1/s.").arg(axisUi.unit));
+        axisUi.speedSpin->setValue((def.topPps / def.pulsePerUnit));
+        axisUi.speedSpin->setToolTip(QStringLiteral("Stored RTB0 top speed in %1/s.").arg(axisUi.unit));
         axisUi.accelSpin = makeSpin<QDoubleSpinBox>(axisGroup, 0.01, 100.0, 0.01);
         configureMotorSpinBox(axisUi.accelSpin, 2, kMotorSpeedColumnWidth);
-        axisUi.accelSpin->setValue(def.defaultAccel);
-        axisUi.accelSpin->setToolTip(QStringLiteral("Kohzu WTB acceleration/deceleration time in seconds. Sent as 10 ms ticks."));
+        axisUi.accelSpin->setValue((def.rampTicks / 100.0));
+        axisUi.accelSpin->setToolTip(QStringLiteral("Stored RTB0 acceleration and deceleration in seconds. Checked at connection and before motion."));
+        for (auto* spin : {axisUi.baseSpeedSpin, axisUi.speedSpin, axisUi.accelSpin})
+            spin->setReadOnly(true);
+        if (!def.calibrated)
+        {
+            // Show raw pps for uncalibrated tilt axes.
+            axisUi.speedUnitLabel->setText("pps");
+            axisUi.baseSpeedSpin->setValue(def.startPps);
+            axisUi.speedSpin->setValue(def.topPps);
+            axisUi.baseSpeedSpin->setToolTip("RTB0 start speed in pulses/s");
+            axisUi.speedSpin->setToolTip("RTB0 top speed in pulses/s");
+        }
+        axisUi.speedSpin->setDecimals(def.calibrated ? places : 0);
+        axisUi.baseSpeedSpin->setDecimals(def.calibrated ? places : 0);
         axisUi.speedUnitLabel->hide();
         auto* speedLayout = new QHBoxLayout();
         speedLayout->setContentsMargins(0, 0, 0, 0);
@@ -1450,12 +1516,210 @@ MainWindow::MainWindow(QWidget* parent)
     }
     motorModeButton_ = new QPushButton(QStringLiteral("Speed"), axisGroup);
     motorStopAllButton_ = new QPushButton(QStringLiteral("Stop"), axisGroup);
+    s7MotorMotionHeader_ = motorMotionHeader_;
+    s7MotorSpeedHeader_ = motorSpeedHeader_;
+    s7MotorModeButton_ = motorModeButton_;
+    s7MotorStopAllButton_ = motorStopAllButton_;
+    motorModeButton_->setObjectName("s7Speed");
     motorStopAllButton_->setStyleSheet(QStringLiteral("QPushButton { background: #b00020; color: white; font-weight: 600; }"));
     connect(motorModeButton_, &QPushButton::clicked, this, &MainWindow::toggleMotorSpeedMode);
     connect(motorStopAllButton_, &QPushButton::clicked, this, &MainWindow::stopAllMotorAxes);
     axisLayout->addWidget(motorModeButton_, axisRow, 0, 1, 3);
     axisLayout->addWidget(motorStopAllButton_, axisRow, 3, 1, 3);
     hardwareLayout->addWidget(axisGroup);
+    s7AxisGroup_ = axisGroup;
+    {
+    auto* s5AxisGroup = new QGroupBox(QStringLiteral("S5 / ARIES / Table 0"), hardwareHost);
+    s5AxisGroup->setObjectName("s5Axes");
+    auto* s5AxisLayout = new QGridLayout(s5AxisGroup);
+    s5AxisLayout->setContentsMargins(8, 8, 8, 8);
+    s5AxisLayout->setHorizontalSpacing(4);
+    s5AxisLayout->setVerticalSpacing(4);
+    s5AxisLayout->setColumnMinimumWidth(0, 70);
+    s5AxisLayout->setColumnMinimumWidth(1, 78);
+    s5AxisLayout->setColumnMinimumWidth(2, 34);
+    s5AxisLayout->setColumnMinimumWidth(3, 126);
+    s5AxisLayout->setColumnMinimumWidth(4, 76);
+    s5AxisLayout->setColumnMinimumWidth(5, 40);
+    s5MotorMotionHeader_ = new QWidget(s5AxisGroup);
+    auto* motionHeaderLayout = new QGridLayout(s5MotorMotionHeader_);
+    motionHeaderLayout->setContentsMargins(0, 0, 0, 0);
+    motionHeaderLayout->setHorizontalSpacing(4);
+    motionHeaderLayout->setColumnMinimumWidth(0, 70);
+    motionHeaderLayout->setColumnMinimumWidth(1, 78);
+    motionHeaderLayout->setColumnMinimumWidth(2, 34);
+    motionHeaderLayout->setColumnMinimumWidth(3, 126);
+    motionHeaderLayout->setColumnMinimumWidth(4, 76);
+    motionHeaderLayout->setColumnMinimumWidth(5, 40);
+    motionHeaderLayout->addWidget(new QLabel(QString(), s5MotorMotionHeader_), 0, 0);
+    motionHeaderLayout->addWidget(makeCenteredHeader(QStringLiteral("Current"), s5MotorMotionHeader_), 0, 1);
+    motionHeaderLayout->addWidget(new QLabel(QString(), s5MotorMotionHeader_), 0, 2);
+    motionHeaderLayout->addWidget(makeCenteredHeader(QStringLiteral("Relative"), s5MotorMotionHeader_), 0, 3);
+    motionHeaderLayout->addWidget(makeCenteredHeader(QStringLiteral("Absolute"), s5MotorMotionHeader_), 0, 4);
+    motionHeaderLayout->addWidget(new QLabel(QString(), s5MotorMotionHeader_), 0, 5);
+    s5AxisLayout->addWidget(s5MotorMotionHeader_, 0, 0, 1, 6);
+
+    s5MotorSpeedHeader_ = new QWidget(s5AxisGroup);
+    auto* speedHeaderLayout = new QHBoxLayout(s5MotorSpeedHeader_);
+    speedHeaderLayout->setContentsMargins(0, 0, 0, 0);
+    speedHeaderLayout->setSpacing(kMotorSpeedColumnSpacing);
+    auto* speedHeaderSpacer = new QWidget(s5MotorSpeedHeader_);
+    speedHeaderSpacer->setFixedWidth(kMotorSpeedColumnsLeftOffset);
+    speedHeaderLayout->addWidget(speedHeaderSpacer);
+    auto* baseHeader = makeCenteredHeader(QStringLiteral("Start Speed/s"), s5MotorSpeedHeader_);
+    auto* speedHeader = makeCenteredHeader(QStringLiteral("Top Speed/s"), s5MotorSpeedHeader_);
+    auto* accelHeader = makeCenteredHeader(QStringLiteral("Ramp (s)"), s5MotorSpeedHeader_);
+    baseHeader->setFixedWidth(kMotorSpeedColumnWidth);
+    speedHeader->setFixedWidth(kMotorSpeedColumnWidth);
+    accelHeader->setFixedWidth(kMotorSpeedColumnWidth);
+    speedHeaderLayout->addWidget(baseHeader);
+    speedHeaderLayout->addWidget(speedHeader);
+    speedHeaderLayout->addWidget(accelHeader);
+    speedHeaderLayout->addStretch();
+    s5AxisLayout->addWidget(s5MotorSpeedHeader_, 0, 0, 1, 6);
+    s5MotorSpeedHeader_->hide();
+
+    int s5AxisRow = 1;
+    for (const auto& def : s5::axes)
+    {
+        MotorAxisUi axisUi;
+        axisUi.name = QString::fromLatin1(def.name);
+        axisUi.axis = def.axis;
+        axisUi.pulsePerUnit = def.pulsePerUnit;
+        axisUi.unit = motorDisplayUnit(QString::fromLatin1(def.unit));
+        // Align limits with representable pulses so UI rounding cannot pass
+        // a one-pulse-over-limit target to the controller.
+        axisUi.softMin = std::ceil(def.softMin * def.pulsePerUnit) / def.pulsePerUnit;
+        axisUi.softMax = std::floor(def.softMax * def.pulsePerUnit) / def.pulsePerUnit;
+
+        auto* axisName = new QLabel("S5_" + axisUi.name, s5AxisGroup);
+        axisName->setObjectName("S5_" + axisUi.name);
+        if (!def.calibrated) axisName->setStyleSheet("color:#986306;");
+        axisName->setToolTip(QStringLiteral("A%1 %2\n%3\n%4\nSoft range: %5 to %6 %7")
+            .arg(def.axis)
+            .arg(QString::fromLatin1(def.channel))
+            .arg(QString::fromLatin1(def.model))
+            .arg(QString::fromLatin1(def.function))
+            .arg(def.softMin, 0, 'f', 4)
+            .arg(def.softMax, 0, 'f', 4)
+            .arg(axisUi.unit));
+        axisUi.nameLabel = axisName;
+        axisUi.positionLabel = new QLabel(QStringLiteral("-"), s5AxisGroup);
+        axisUi.positionLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        axisUi.positionLabel->setFixedWidth(78);
+        axisUi.unitLabel = new QLabel(axisUi.unit, s5AxisGroup);
+        axisUi.unitLabel->setAlignment(Qt::AlignCenter);
+        axisUi.unitLabel->setFixedWidth(34);
+        axisUi.statusLabel = new QLabel(QStringLiteral(""), s5AxisGroup);
+        axisUi.statusLabel->setVisible(false);
+        axisUi.relativeMinusButton = makeCompactMotorButton(QStringLiteral("-"), s5AxisGroup);
+        axisUi.relativeSpin = makeSpin<QDoubleSpinBox>(s5AxisGroup, 0.0, std::abs(def.softMax - def.softMin), def.defaultStep);
+        configureMotorSpinBox(axisUi.relativeSpin, 4, 76);
+        const int places = axisUi.unit == "°" ? 4 : (def.axis == 20 ? 2 : 1);
+        axisUi.relativeSpin->setDecimals(places);
+        axisUi.relativeSpin->setValue(def.defaultStep);
+        axisUi.relativePlusButton = makeCompactMotorButton(QStringLiteral("+"), s5AxisGroup);
+        axisUi.absoluteSpin = makeSpin<QDoubleSpinBox>(s5AxisGroup, def.softMin, def.softMax, def.defaultStep);
+        configureMotorSpinBox(axisUi.absoluteSpin, 4, 76);
+        axisUi.absoluteSpin->setDecimals(places);
+        axisUi.absoluteSpin->setValue(0.0);
+        axisUi.goButton = new QPushButton(QStringLiteral("Go"), s5AxisGroup);
+        axisUi.goButton->setFixedWidth(40);
+        axisUi.speedUnitLabel = new QLabel(axisUi.unit, s5AxisGroup);
+        axisUi.speedUnitLabel->setAlignment(Qt::AlignCenter);
+        axisUi.speedUnitLabel->setFixedWidth(34);
+        axisUi.baseSpeedSpin = makeSpin<QDoubleSpinBox>(s5AxisGroup, 0.0001, 1000000.0, (def.startPps / def.pulsePerUnit));
+        configureMotorSpinBox(axisUi.baseSpeedSpin, 4, kMotorSpeedColumnWidth);
+        axisUi.baseSpeedSpin->setValue((def.startPps / def.pulsePerUnit));
+        axisUi.baseSpeedSpin->setToolTip(QStringLiteral("Stored RTB0 start speed in %1/s.").arg(axisUi.unit));
+        axisUi.speedSpin = makeSpin<QDoubleSpinBox>(s5AxisGroup, 0.0001, 1000000.0, (def.topPps / def.pulsePerUnit));
+        configureMotorSpinBox(axisUi.speedSpin, 4, kMotorSpeedColumnWidth);
+        axisUi.speedSpin->setValue((def.topPps / def.pulsePerUnit));
+        axisUi.speedSpin->setToolTip(QStringLiteral("Stored RTB0 top speed in %1/s.").arg(axisUi.unit));
+        axisUi.accelSpin = makeSpin<QDoubleSpinBox>(s5AxisGroup, 0.01, 100.0, 0.01);
+        configureMotorSpinBox(axisUi.accelSpin, 2, kMotorSpeedColumnWidth);
+        axisUi.accelSpin->setValue((def.rampTicks / 100.0));
+        axisUi.accelSpin->setToolTip(QStringLiteral("Stored RTB0 acceleration and deceleration in seconds. Checked at connection and before motion."));
+        for (auto* spin : {axisUi.baseSpeedSpin, axisUi.speedSpin, axisUi.accelSpin})
+            spin->setReadOnly(true);
+        if (!def.calibrated)
+        {
+            // Show raw pps for uncalibrated tilt axes.
+            axisUi.speedUnitLabel->setText("pps");
+            axisUi.baseSpeedSpin->setValue(def.startPps);
+            axisUi.speedSpin->setValue(def.topPps);
+            axisUi.baseSpeedSpin->setToolTip("RTB0 start speed in pulses/s");
+            axisUi.speedSpin->setToolTip("RTB0 top speed in pulses/s");
+        }
+        axisUi.speedSpin->setDecimals(def.calibrated ? places : 0);
+        axisUi.baseSpeedSpin->setDecimals(def.calibrated ? places : 0);
+        axisUi.speedUnitLabel->hide();
+        auto* speedLayout = new QHBoxLayout();
+        speedLayout->setContentsMargins(0, 0, 0, 0);
+        speedLayout->setSpacing(kMotorSpeedColumnSpacing);
+        speedLayout->addWidget(axisUi.baseSpeedSpin);
+        speedLayout->addWidget(axisUi.speedSpin);
+        speedLayout->addWidget(axisUi.accelSpin);
+        auto* speedWidget = new QWidget(s5AxisGroup);
+        speedWidget->setLayout(speedLayout);
+        speedWidget->setFixedWidth(kMotorSpeedColumnWidth * 3 + kMotorSpeedColumnSpacing * 2);
+        speedWidget->hide();
+        axisUi.speedWidget = speedWidget;
+
+        s5AxisLayout->addWidget(axisName, s5AxisRow, 0);
+        s5AxisLayout->addWidget(axisUi.positionLabel, s5AxisRow, 1);
+        s5AxisLayout->addWidget(axisUi.unitLabel, s5AxisRow, 2);
+        auto* relativeLayout = new QHBoxLayout();
+        relativeLayout->setContentsMargins(0, 0, 0, 0);
+        relativeLayout->setSpacing(0);
+        relativeLayout->addWidget(axisUi.relativeMinusButton);
+        relativeLayout->addWidget(axisUi.relativeSpin);
+        relativeLayout->addWidget(axisUi.relativePlusButton);
+        auto* relativeWidget = new QWidget(s5AxisGroup);
+        relativeWidget->setLayout(relativeLayout);
+        relativeWidget->setFixedWidth(124);
+        axisUi.relativeWidget = relativeWidget;
+        s5AxisLayout->addWidget(relativeWidget, s5AxisRow, 3);
+        s5AxisLayout->addWidget(axisUi.absoluteSpin, s5AxisRow, 4);
+        s5AxisLayout->addWidget(axisUi.goButton, s5AxisRow, 5);
+        s5AxisLayout->addWidget(axisUi.speedUnitLabel, s5AxisRow, 2);
+        s5AxisLayout->addWidget(axisUi.speedWidget, s5AxisRow, 3, 1, 3);
+
+        const QString axisKey = QStringLiteral("S5_") + axisUi.name;
+        connect(axisUi.relativeMinusButton, &QPushButton::clicked, this, [this, axisKey]() {
+            moveMotorAxisRelative(axisKey, -1);
+        });
+        connect(axisUi.relativePlusButton, &QPushButton::clicked, this, [this, axisKey]() {
+            moveMotorAxisRelative(axisKey, 1);
+        });
+        connect(axisUi.goButton, &QPushButton::clicked, this, [this, axisKey]() {
+            moveMotorAxis(axisKey);
+        });
+        if (axisKey == QStringLiteral("R") && axisUi.speedSpin)
+        {
+            connect(axisUi.speedSpin, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [this](double) {
+                updateCtFlyDerivedParams();
+            });
+        }
+
+        motorAxes_.insert(axisKey, axisUi);
+        motorAxisNamesByNumber_.insert(axisUi.axis, axisKey);
+        ++s5AxisRow;
+    }
+    s5MotorModeButton_ = new QPushButton(QStringLiteral("Speed"), s5AxisGroup);
+    s5MotorStopAllButton_ = new QPushButton(QStringLiteral("Stop"), s5AxisGroup);
+    s5MotorModeButton_->setObjectName("s5Speed");
+    s5MotorStopAllButton_->setStyleSheet(QStringLiteral("QPushButton { background: #b00020; color: white; font-weight: 600; }"));
+    connect(s5MotorModeButton_, &QPushButton::clicked, this, &MainWindow::toggleMotorSpeedMode);
+    connect(s5MotorStopAllButton_, &QPushButton::clicked, this, &MainWindow::stopAllMotorAxes);
+    s5AxisLayout->addWidget(s5MotorModeButton_, s5AxisRow, 0, 1, 3);
+    s5AxisLayout->addWidget(s5MotorStopAllButton_, s5AxisRow, 3, 1, 3);
+    hardwareLayout->addWidget(s5AxisGroup);
+    s5AxisGroup_ = s5AxisGroup;
+    s5AxisGroup_->hide();
+    for (const auto& def : s7::axes)
+        activeMotorAxisKeys_.insert(QString::fromLatin1(def.name));
+    }
     hardwareLayout->addStretch();
     hardwareScroll->setWidget(hardwareHost);
     mainLayout->addWidget(hardwareScroll, 2);
@@ -1744,9 +2008,12 @@ MainWindow::MainWindow(QWidget* parent)
 
     writeStartupTrace(QStringLiteral("MainWindow UI constructed; starting camera worker"));
     startCameraWorker();
+#ifdef CT_HAS_DCAM
+    setupGratingLink(cameraGroup);
+#endif
     writeStartupTrace(QStringLiteral("Camera worker started; starting motor worker"));
     startMotorWorker();
-    writeStartupTrace(QStringLiteral("BL13HB: automatic motor connection disabled"));
+    writeStartupTrace(QStringLiteral("BL13HB: scheduling automatic ARIES connection"));
     updateMotorUiEnabled();
 
     writeStartupTrace(QStringLiteral("Connecting UI signals"));
@@ -1953,7 +2220,9 @@ MainWindow::MainWindow(QWidget* parent)
             QTimer::singleShot(static_cast<int>(kReconQueueCameraSettleMs), this, &MainWindow::startNextQueuedReconstruction);
         }
     });
-    // Offline handoff: no environment-driven automatic acquisition or replay.
+#ifdef CT_HAS_DCAM
+    QTimer::singleShot(0, this, &MainWindow::requestMotorConnect);
+#endif
 }
 
 MainWindow::~MainWindow()
@@ -2018,8 +2287,8 @@ void MainWindow::applyConfig(const AppConfig& config)
     cameraSnapPaddingSpin_->setValue(config.cameraUi.snapPadding);
     cameraSnapIndexSpin_->setValue(config.cameraUi.snapIndex);
     cameraSaveDirEdit_->setText(config.cameraUi.saveDir);
-    motorHostEdit_->setText(config.kohzuUi.host);
-    motorPortSpin_->setValue(config.kohzuUi.port);
+    motorHostEdit_->setText(s7::host);
+    motorPortSpin_->setValue(s7::port);
     applyMosaicConfig(config.mosaic);
     mosaicFormalProjectionCount_->setValue(config.ctAcquisitionUi.mosaicFormalProjectionCount);
     mosaicFormalScanMode_->setCurrentIndex(config.ctAcquisitionUi.mosaicFormalScanMode);
@@ -2049,34 +2318,8 @@ void MainWindow::applyConfig(const AppConfig& config)
     {
         ctFlyAllowedBlurSpin_->setValue(config.ctFly.allowedBlurPx);
     }
-    for (auto it = motorAxes_.begin(); it != motorAxes_.end(); ++it)
-    {
-        const auto motorIt = config.motorAxes.constFind(it.key());
-        if (motorIt == config.motorAxes.constEnd())
-        {
-            continue;
-        }
-        if (it->relativeSpin && motorIt.value().hasRelativeStep)
-        {
-            it->relativeSpin->setValue(std::abs(motorIt.value().relativeStep));
-        }
-        if (it->absoluteSpin && motorIt.value().hasAbsoluteTarget)
-        {
-            it->absoluteSpin->setValue(motorIt.value().absoluteTarget);
-        }
-        if (it->baseSpeedSpin && motorIt.value().hasBaseSpeed)
-        {
-            it->baseSpeedSpin->setValue(motorIt.value().baseSpeed);
-        }
-        if (it->speedSpin)
-        {
-            it->speedSpin->setValue(motorIt.value().speed);
-        }
-        if (it->accelSpin)
-        {
-            it->accelSpin->setValue(motorIt.value().accel);
-        }
-    }
+    // BL16U2 sessions use the same short keys for different hardware.
+    // Never restore their targets, jog increments or ramp times.
     updateCtModeUiState();
     updateReconMethodUiState();
     updateCtFlyDerivedParams();
@@ -2498,6 +2741,7 @@ void MainWindow::invalidateTimingCalibration(const QString& reason)
 
 void MainWindow::startTimingCalibration()
 {
+    if (gratingActive_) return;
     if (mosaicRunning_) return;
     if (timingCalibrationRunning_ || ctRunning_ || !cameraWorker_)
     {
@@ -2732,7 +2976,7 @@ void MainWindow::handleTimingCalibrationResult(const PvcamTimingCalibrationResul
 void MainWindow::updateCtModeUiState()
 {
     const int modeIndex = ctModeTabs_ ? ctModeTabs_->currentIndex() : kCtTabStep;
-    const bool controlsEnabled = !ctRunning_ && !mosaicRunning_ && !timingCalibrationRunning_;
+    const bool controlsEnabled = !gratingActive_ && !ctRunning_ && !mosaicRunning_ && !timingCalibrationRunning_;
     const bool timingReady = timingCalibrationValid_ && timingCalibrationMatchesCurrentUi();
     const bool stepMode = modeIndex == kCtTabStep || modeIndex == 4;
     const bool timingMode = modeIndex == kCtTabTiming;
@@ -3776,8 +4020,97 @@ void MainWindow::startCameraWorker()
     ctWriterThread_.start();
 }
 
+#ifdef CT_HAS_DCAM
+void MainWindow::setupGratingLink(QGroupBox* cameraGroup)
+{
+    gratingLink_ = new GratingLink(this);
+    connect(gratingButton_, &QPushButton::clicked, this, &MainWindow::toggleGratingLink);
+    connect(gratingLink_, &GratingLink::status, gratingStatus_, &QLabel::setText);
+    connect(gratingLink_, &GratingLink::prepareCamera, this, [this] {
+        QMetaObject::invokeMethod(cameraWorker_, "beginPreparedCapture", Qt::QueuedConnection,
+            Q_ARG(ct::PvcamCaptureSettings, gratingSettings_));
+    });
+    connect(cameraWorker_, &PvcamCameraWorker::preparedCaptureReady, gratingLink_, &GratingLink::prepared);
+    connect(gratingLink_, &GratingLink::expose, cameraWorker_,
+        &PvcamCameraWorker::captureGratingFrame, Qt::QueuedConnection);
+    connect(cameraWorker_, &PvcamCameraWorker::gratingFrameFinished, this,
+        [this](const CameraFrame& frame, const QString& error) {
+            if (shuttingDown_ || !gratingActive_) return;
+            gratingLink_->captured(frame, error);
+            if (error.isEmpty()) updateCameraFrame(frame);
+        });
+    connect(gratingLink_, &GratingLink::saved, this, [this](int index, const QString& path) {
+        cameraSnapIndexSpin_->setValue(index + 1);
+        appendLog("Grating TIFF: " + path);
+    });
+    connect(gratingLink_, &GratingLink::finished, this, [this,cameraGroup](bool ok, const QString& detail) {
+        if (shuttingDown_) return;
+        gratingStatus_->setText(ok ? detail : QStringLiteral("联动已停止 · 查看日志"));
+        gratingStatus_->setToolTip(detail);
+        appendLog("Grating: " + detail);
+        gratingButton_->setEnabled(false);
+        cameraWorker_->stopCapture(); // atomic; close handles on the worker thread
+        auto* worker = cameraWorker_;
+        QMetaObject::invokeMethod(worker, [this,worker,cameraGroup] {
+            worker->endPreparedCapture();
+            QMetaObject::invokeMethod(this, [this,cameraGroup] {
+                if (shuttingDown_) return;
+                cameraGroup->setEnabled(true);
+                gratingButton_->setEnabled(true);
+                lockForGrating(false);
+            }, Qt::QueuedConnection);
+        }, Qt::QueuedConnection);
+    });
+    connect(gratingLink_, &GratingLink::status, cameraGroup, [cameraGroup] { cameraGroup->setEnabled(false); });
+}
+
+void MainWindow::lockForGrating(bool locked)
+{
+    gratingActive_ = locked;
+    gratingButton_->setText(locked ? QStringLiteral("取消联动") : QStringLiteral("光栅联动"));
+    ctModeTabs_->setEnabled(!locked);
+    updateCtModeUiState();
+    updateMotorUiEnabled();
+}
+
+void MainWindow::toggleGratingLink()
+{
+    if (gratingActive_) return gratingLink_->cancel("Cancelled in XStream");
+    if (!cameraWorker_ || cameraLiveRunning_ || cameraRestartLiveAfterStop_
+        || !cameraLiveButton_->isEnabled() || cameraSnapSaveInProgress_ || pendingSingleSnapIndex_ >= 0
+        || timingCalibrationPendingAfterLiveStop_ || timingCalibrationRunning_ || ctRunning_
+        || mosaicRunning_ || mosaicChecking_ || mosaicRecoveringJobs_ || ctRecoveryPending_ || ctHardwareStopPending_
+        || std::any_of(motorAxes_.cbegin(),motorAxes_.cend(),[](const auto& a){return a.active;})) {
+        gratingStatus_->setText(QStringLiteral("请先关闭 Live，等待其他操作结束"));
+        return;
+    }
+    normalizeCameraRoi();
+    auto& s = gratingSettings_;
+    s.frameCount = s.framePoolCapacity = s.queueCapacity = 1;
+    s.exposureValue = cameraExposureSpin_->value();
+    s.exposureUnit = cameraExposureUnitFromText(cameraExposureUnitCombo_->currentText());
+    s.roiX = cameraRoiXSpin_->value();
+    s.roiY = cameraRoiYSpin_->value();
+    s.roiWidth = cameraRoiWidthSpin_->value();
+    s.roiHeight = cameraRoiHeightSpin_->value();
+    GratingLink::Options opts{cameraSaveDirEdit_->text().trimmed(), cameraSnapPrefixEdit_->text(),
+        cameraSnapPaddingSpin_->value(), cameraSnapIndexSpin_->value(), s.roiX, s.roiY, s.roiWidth,
+        s.roiHeight, exposureMsFromSettings(s)};
+    QString error;
+    if (!gratingLink_->listen(opts, &error)) {
+        appendLog("Grating: " + error);
+        gratingStatus_->setText(QStringLiteral("无法启用 · 查看日志"));
+        return;
+    }
+    gratingStatus_->setToolTip(QStringLiteral("本机 127.0.0.1:42321 · 在光栅尺窗口开始扫描"));
+    lockForGrating(true);
+    appendLog("Grating ready on 127.0.0.1:42321. Waiting for the local scanner.");
+}
+#endif
+
 void MainWindow::snapCameraFrame()
 {
+    if (gratingActive_) return;
     if (mosaicRunning_) return;
     if (!cameraWorker_)
     {
@@ -3904,6 +4237,7 @@ void MainWindow::snapCameraFrame()
 
 void MainWindow::toggleCameraLivePreview()
 {
+    if (gratingActive_) return;
     if (mosaicRunning_) return;
     ++liveRestoreGeneration_;
     if (!cameraWorker_)
@@ -4282,6 +4616,7 @@ void MainWindow::startReconstruction()
 
 void MainWindow::startCtAcquisition()
 {
+    if (gratingActive_) return;
     if (ctModeTabs_->currentIndex() == 4 && !mosaicLaunchingTile_)
     {
         startMosaicAcquisition();
@@ -4321,6 +4656,24 @@ void MainWindow::startCtAcquisition()
         {
             ctModeTabs_->setCurrentIndex(kCtTabTiming);
         }
+        return;
+    }
+    if (requestedFlyMode && !qEnvironmentVariableIsSet("CT_UI_SMOKE"))
+    {
+        appendLog("S7 Fly is unavailable with the stored positioning profile.");
+        return;
+    }
+    if (!requestedTimeSeriesMode && std::any_of(motorAxes_.cbegin(), motorAxes_.cend(),
+        [](const auto& axis) { return axis.active; }))
+    {
+        appendLog("S7: wait for all motors to stop before CT.");
+        return;
+    }
+    if (!requestedTimeSeriesMode && motorConnected_ && !qEnvironmentVariableIsSet("CT_UI_SMOKE")
+        && (!motorArmed_ || !motorAxes_["R"].profileOk || !motorAxes_["Y"].profileOk
+            || !motorAxes_["R"].hasPosition || !motorAxes_["Y"].hasPosition))
+    {
+        appendLog("S7: enable motion after checking R/Y readbacks and RTB0.");
         return;
     }
     if (!requestedTimeSeriesMode && !motorConnected_)
@@ -4666,6 +5019,7 @@ void MainWindow::startCtAcquisition()
     ctEstimatedTotalFrames_ = estimateCtTotalFrames();
     ctEstimatedTotalSeconds_ = estimateCtAcquisitionSeconds(ctEstimatedTotalFrames_);
     ctRunning_ = true;
+    updateMotorUiEnabled();
     writeCtRecoveryState(QStringLiteral("RUNNING"), QStringLiteral("%1 acquisition started.")
         .arg(ctSettings_.mode == CtAcquisitionMode::FlyScan ? QStringLiteral("FlyScan") : QStringLiteral("StepAndShoot")));
 
@@ -5221,6 +5575,7 @@ void MainWindow::startInternalCtReplay()
     ctLastFlatAfterProjectionCount_ = -1;
     ctCorReferenceCaptured_ = acq.value(QStringLiteral("COR_REFERENCE_CAPTURED")).toBool(false);
     ctRunning_ = true;
+    updateMotorUiEnabled();
     ctReplayRunning_ = true;
     ctStopRequested_ = false;
     ctWaitingForFrame_ = false;
@@ -5692,10 +6047,7 @@ void MainWindow::startCtMotorSpeedTableSetup()
         QMetaObject::invokeMethod(kohzuController_, "setIdlePollingEnabled", Qt::QueuedConnection,
             Q_ARG(bool, false));
     }
-    appendLog(ctSettings_.mode == CtAcquisitionMode::FlyScan
-        ? QStringLiteral("CT motor setup: preloading R/Y positioning profiles; Fly R profile will be written after lead idle.")
-        : QStringLiteral("CT motor setup: preloading R/Y step speed table %1 once for this acquisition.")
-            .arg(kCtStepSpeedTable));
+    appendLog("S7: verifying stored R/Y speed table 0.");
     sendNextCtMotorSpeedTableSetup();
 }
 
@@ -5735,32 +6087,7 @@ void MainWindow::sendNextCtMotorSpeedTableSetup()
 
     const double configuredBaseSpeed = it->baseSpeedSpin ? it->baseSpeedSpin->value() : 1.0;
     const double configuredTopSpeed = it->speedSpin ? it->speedSpin->value() : 2.0;
-    double configuredAccel = it->accelSpin ? it->accelSpin->value() : 0.5;
-    // A normal 1.5 s ramp is appropriate for long positioning moves and for
-    // the Fly lead/sweep.  It is pathological for fine step-and-shoot CT:
-    // at 1080 projections each R move is only 0.1667 deg, so the axis spends
-    // almost the entire move accelerating and decelerating and never reaches
-    // the configured top speed.  Use a bounded short ramp only for the fine
-    // step profile; Fly and larger step angles retain the configured ramp.
-    if (ctSettings_.mode == CtAcquisitionMode::StepAndShoot
-        && axisName == QStringLiteral("R")
-        && ctSettings_.projectionCount > 0
-        && (180.0 / static_cast<double>(ctSettings_.projectionCount)) <= 1.0)
-    {
-        // 0.50 s is the conservative fine-step setting used by the other
-        // positioning axes; it materially reduces the triangular-move time
-        // without introducing the very high acceleration of a 0.10 s ramp.
-        constexpr double kFineStepAccelSeconds = 0.50;
-        configuredAccel = std::min(configuredAccel, kFineStepAccelSeconds);
-        appendLog(QStringLiteral("CT fine-step R profile: angle step=%1 deg, accel/decel=%2 s (configured=%3 s).")
-            .arg(180.0 / static_cast<double>(ctSettings_.projectionCount), 0, 'f', 6)
-            .arg(configuredAccel, 0, 'f', 2)
-            .arg(it->accelSpin ? it->accelSpin->value() : 0.5, 0, 'f', 2));
-    }
-    // All setup/lead/flat moves use the ordinary positioning profile.  The
-    // formal Fly R sweep calls configureSpeedTableAndMoveAbsolute() below and
-    // performs the one intentional WTB transition to the Fly profile after
-    // the lead move has completed and the axis has been confirmed idle.
+    const double configuredAccel = it->accelSpin->value();
     const MotorSpeedTableParams speedParams = makeMotorSpeedTableParams(
         QStringLiteral("CT %1").arg(axisName),
         kCtStepSpeedTable,
@@ -6395,6 +6722,7 @@ void MainWindow::finishCtAcquisition(bool ok, const QString& message)
         : (motorNeedsStop ? QStringLiteral("STOPPING") : QStringLiteral("STOPPED"));
     writeCtRecoveryState(ok && mosaicRunning_ ? QStringLiteral("RUNNING") : recoveryState, message);
     ctHardwareStopPending_ = motorNeedsStop || ctRecoveryPending_;
+    updateMotorUiEnabled();
     ctReplayRunning_ = false;
     ctMotorSpeedTablesReady_ = false;
     ctMotorSpeedSetupStage_ = 0;
@@ -7863,9 +8191,44 @@ void MainWindow::startMotorWorker()
         kohzuController_->addAxis(it->axis);
     }
     kohzuController_->moveToThread(&kohzuThread_);
+    connect(kohzuController_, &KohzuController::motionFault, this, [this](int, const QString& reason) {
+        appendLog(reason);
+        motorArmed_ = false;
+        if (ctRunning_ && ctSettings_.mode != CtAcquisitionMode::TimeSeries2D) finishCtAcquisition(false, reason);
+        else if (mosaicRunning_) abortMosaic(reason);
+        updateMotorUiEnabled();
+    });
+    connect(kohzuController_, &KohzuController::profileChecked, this, [this](int axis, bool ok, const QString& detail) {
+        const QString key = motorAxisNamesByNumber_.value(axis);
+        if (key.isEmpty()) return;
+        auto& a = motorAxes_[key];
+        if (!a.profileOk || !ok)
+            appendLog(QString("S7_%1 A%2 RTB0/SYS %3  %4").arg(key).arg(axis).arg(ok ? "OK" : "BLOCKED").arg(detail));
+        a.profileOk = ok;
+        if (!ok)
+        {
+            a.hasPosition = false;
+            a.positionLabel->setText("-");
+        }
+        if (!ok) a.nameLabel->setStyleSheet("color:#b00020;font-weight:600");
+        else a.nameLabel->setStyleSheet((s7::find(axis) || s5::find(axis)) ? "" : "color:#986306");
+        a.accelSpin->setToolTip(ok ? detail : "Profile mismatch. Motion blocked. " + detail);
+        updateMotorUiEnabled();
+    });
     connect(kohzuController_, &KohzuController::connectionChanged, this, [this](bool connected) {
         if (shuttingDown_) { return; }
         motorConnected_ = connected;
+        motorArmed_ = false;
+        if (!connected)
+        {
+            for (auto& a : motorAxes_)
+            {
+                a.profileOk = a.hasPosition = a.active = false;
+                a.positionLabel->setText("-");
+            }
+            if (ctRunning_ && ctSettings_.mode != CtAcquisitionMode::TimeSeries2D)
+                finishCtAcquisition(false, "S7 disconnected.");
+        }
         if (!connected && mosaicRunning_) abortMosaic(QStringLiteral("Kohzu disconnected during mosaic."));
         motorConnectionLabel_->setText(connected ? QStringLiteral("Connected") : QStringLiteral("Disconnected"));
         updateMotorUiEnabled();
@@ -7899,7 +8262,7 @@ void MainWindow::startMotorWorker()
             ctRecoveryPending_ = false;
             ctHardwareStopPending_ = false;
             if (!mosaicRunning_ && !ctRunning_) setMosaicLocked(false);
-            writeCtRecoveryState(QStringLiteral("RECOVERED"), QStringLiteral("Controlled stop and idle polling completed."));
+            writeCtRecoveryState(QStringLiteral("RECOVERED"), QStringLiteral("S7 idle and position polling completed."));
             appendLog(QStringLiteral("CT recovery confirmed; new acquisitions are enabled."));
         }
         else if (ctRecoveryPending_ && label == QStringLiteral("Kohzu recovery") && !ok)
@@ -7973,7 +8336,16 @@ void MainWindow::configureMotorAxes()
 
 void MainWindow::requestMotorConnect()
 {
-    appendLog(QStringLiteral("BL13HB: motor connections disabled."));
+    if (!kohzuController_ || ctRunning_ || mosaicRunning_) return;
+    motorConnectButton_->setEnabled(false);
+    if (motorConnected_)
+        QMetaObject::invokeMethod(kohzuController_, "shutdown", Qt::QueuedConnection);
+    else
+    {
+        motorConnectionLabel_->setText("Reading ARIES...");
+        QMetaObject::invokeMethod(kohzuController_, "connectToController", Qt::QueuedConnection,
+            Q_ARG(QString, QString(s7::host)), Q_ARG(quint16, quint16(s7::port)));
+    }
 }
 
 void MainWindow::updateMotorAxisPosition(int axis, qint64 positionPulse, const QString& statusRaw)
@@ -7989,7 +8361,16 @@ void MainWindow::updateMotorAxisPosition(int axis, qint64 positionPulse, const Q
     const double userValue = static_cast<double>(positionPulse) / axisUi.pulsePerUnit;
     axisUi.currentValue = userValue;
     axisUi.hasPosition = true;
-    axisUi.positionLabel->setText(QStringLiteral("%1").arg(userValue, 0, 'f', 4));
+    const bool calibrated = s7::find(axis) || s5::find(axis);
+    const int precision = axisUi.unit == "°" ? 4 : ((axis == 20 || axis == 6) ? 2 : 1);
+    axisUi.positionLabel->setText(calibrated ? QString::number(userValue, 'f', precision) : QString::number(positionPulse));
+    if (!calibrated) axisUi.unitLabel->setText("step");
+    if (firstPosition)
+    {
+        appendLog(QString("%1_%2 A%3: %4 step, %5 %6").arg(activeMotorBank_).arg(name).arg(axis).arg(positionPulse)
+            .arg(axisUi.positionLabel->text(),axisUi.unitLabel->text()));
+        updateMotorUiEnabled();
+    }
     axisUi.positionLabel->setToolTip(QStringLiteral("%1 pulse\n%2").arg(positionPulse).arg(statusRaw));
     if (firstPosition && axisUi.absoluteSpin)
     {
@@ -8019,9 +8400,7 @@ void MainWindow::updateMotorAxisActive(int axis, bool active)
                 Q_ARG(QString, mosaicPendingLabel_ + " verify"));
         }
     }
-    axisUi.goButton->setEnabled(motorConnected_ && !active && !mosaicRunning_ && !ctRecoveryPending_);
-    axisUi.relativeMinusButton->setEnabled(motorConnected_ && !active && !motorSpeedMode_ && !mosaicRunning_ && !ctRecoveryPending_);
-    axisUi.relativePlusButton->setEnabled(motorConnected_ && !active && !motorSpeedMode_ && !mosaicRunning_ && !ctRecoveryPending_);
+    updateMotorUiEnabled();
     if (ctRunning_ && !ctStopRequested_ && ctWaitingForMotor_ && !active && (axis == ctSettings_.rAxis || axis == ctSettings_.yAxis))
     {
         const QString action = ctPendingMotorAction_;
@@ -8065,7 +8444,8 @@ void MainWindow::updateMotorAxisActive(int axis, bool active)
 
 void MainWindow::moveMotorAxis(const QString& name)
 {
-    if (mosaicRunning_) return;
+    if (gratingActive_) return;
+    if (mosaicRunning_ || ctRunning_ || !motorArmed_ || ctHardwareStopPending_ || ctRecoveryPending_) return;
     auto it = motorAxes_.find(name);
     if (it == motorAxes_.end())
     {
@@ -8117,6 +8497,7 @@ void MainWindow::moveMotorAxis(const QString& name)
         it->speedSpin ? it->speedSpin->value() : 2.0,
         it->accelSpin ? it->accelSpin->value() : 0.5);
     it->active = true;
+    updateMotorUiEnabled();
     it->goButton->setEnabled(false);
     QMetaObject::invokeMethod(
         kohzuController_,
@@ -8136,7 +8517,8 @@ void MainWindow::moveMotorAxis(const QString& name)
 
 void MainWindow::moveMotorAxisRelative(const QString& name, int direction)
 {
-    if (mosaicRunning_) return;
+    if (gratingActive_) return;
+    if (mosaicRunning_ || ctRunning_ || !motorArmed_ || ctHardwareStopPending_ || ctRecoveryPending_) return;
     auto it = motorAxes_.find(name);
     if (it == motorAxes_.end())
     {
@@ -8199,6 +8581,7 @@ void MainWindow::moveMotorAxisRelative(const QString& name, int direction)
         it->speedSpin ? it->speedSpin->value() : 2.0,
         it->accelSpin ? it->accelSpin->value() : 0.5);
     it->active = true;
+    updateMotorUiEnabled();
     it->relativeMinusButton->setEnabled(false);
     it->relativePlusButton->setEnabled(false);
     it->goButton->setEnabled(false);
@@ -8243,12 +8626,9 @@ void MainWindow::stopMotorAxis(const QString& name)
 void MainWindow::stopAllMotorAxes()
 {
     if (mosaicRunning_) { abortMosaic(QStringLiteral("All-axis Stop requested.")); return; }
-    if (!motorConnected_)
-    {
-        appendLog(QStringLiteral("Kohzu is not connected."));
-        return;
-    }
-    appendLog(QStringLiteral("Stopping all Kohzu axes with STP0/0 deceleration stop."));
+    if (ctRunning_ && ctSettings_.mode != CtAcquisitionMode::TimeSeries2D) { stopCtAcquisition(); return; }
+    if (!motorConnected_) return;
+    appendLog(QStringLiteral("Stopping S7 X90, X0, R, Z and Y."));
     QMetaObject::invokeMethod(kohzuController_, "stopAllAxes", Qt::QueuedConnection);
 }
 
@@ -8279,34 +8659,54 @@ void MainWindow::toggleMotorSpeedMode()
 
 void MainWindow::updateMotorUiEnabled()
 {
-    motorHostEdit_->setEnabled(!motorConnected_);
-    motorPortSpin_->setEnabled(!motorConnected_);
-    motorModeButton_->setEnabled(!mosaicRunning_);
-    motorStopAllButton_->setEnabled(motorConnected_);
-    for (auto it = motorAxes_.begin(); it != motorAxes_.end(); ++it)
+    bool moving = false;
+    int checked = 0;
+    for (const auto& key : activeMotorAxisKeys_)
     {
-        it->goButton->setEnabled(motorConnected_ && !it->active && !mosaicRunning_ && !ctRecoveryPending_);
-        it->relativeMinusButton->setEnabled(motorConnected_ && !it->active && !motorSpeedMode_ && !mosaicRunning_ && !ctRecoveryPending_);
-        it->relativePlusButton->setEnabled(motorConnected_ && !it->active && !motorSpeedMode_ && !mosaicRunning_ && !ctRecoveryPending_);
-        it->relativeSpin->setEnabled(!it->active && !motorSpeedMode_);
-        it->absoluteSpin->setEnabled(!it->active && !motorSpeedMode_);
-        if (it->baseSpeedSpin)
-        {
-            it->baseSpeedSpin->setEnabled(motorSpeedMode_);
-        }
-        if (it->speedSpin)
-        {
-            it->speedSpin->setEnabled(motorSpeedMode_);
-        }
-        if (it->accelSpin)
-        {
-            it->accelSpin->setEnabled(motorSpeedMode_);
-        }
+        const auto& a = motorAxes_[key];
+        moving |= a.active;
+        if (a.profileOk && a.hasPosition) ++checked;
+    }
+    const bool busy = gratingActive_ || ctRunning_ || mosaicRunning_ || ctHardwareStopPending_ || ctRecoveryPending_;
+    const int activeAxisCount = activeMotorAxisKeys_.size();
+    if (motorConnected_ && checked == activeAxisCount && activeAxisCount > 0 && !motorArmed_ && !moving && !busy)
+    {
+        motorArmed_ = true;
+        QMetaObject::invokeMethod(kohzuController_, "setMotionEnabled", Qt::QueuedConnection, Q_ARG(bool, true));
+        appendLog(QStringLiteral("%1 startup checks passed; motion controls enabled.").arg(activeMotorBank_));
+    }
+    motorConnectButton_->setEnabled(!moving && !ctRunning_ && !mosaicRunning_ && !motorArmed_);
+    motorConnectButton_->setText(motorConnected_ ? "Disconnect" : QString("Connect %1").arg(activeMotorBank_));
+    motorArmButton_->setEnabled(motorConnected_ && checked == activeAxisCount && activeAxisCount > 0 && !moving && !busy);
+    motorArmButton_->setText(motorArmed_ ? "Lock motion" : "Enable motion");
+    motorConnectionLabel_->setText(!motorConnected_ ? "Disconnected" :
+        QString("%1  ·  %2/%3 checked  ·  %4").arg(motorArmed_ ? "Motion enabled" : "Read only")
+            .arg(checked).arg(activeAxisCount).arg(activeMotorBank_));
+    motorConnectionLabel_->setStyleSheet(motorArmed_ ? "color:#b00020;font-weight:600" : "");
+    motorModeButton_->setEnabled(!mosaicRunning_);
+    motorStopAllButton_->setEnabled(motorConnected_ && (motorArmed_ || moving));
+    for (const auto& key : activeMotorAxisKeys_)
+    {
+        auto& a = motorAxes_[key];
+        const bool ready = motorConnected_ && motorArmed_ && !moving && a.profileOk && a.hasPosition
+            && (s7::find(a.axis) || s5::find(a.axis)) && !a.active && !busy && !motorSpeedMode_;
+        a.goButton->setEnabled(ready);
+        a.relativeMinusButton->setEnabled(ready);
+        a.relativePlusButton->setEnabled(ready);
+        a.relativeSpin->setEnabled(ready);
+        a.absoluteSpin->setEnabled(ready);
     }
 }
 
 void MainWindow::closeEvent(QCloseEvent* event)
 {
+    if (motorConnected_ && (mosaicRunning_ || (ctRunning_ && ctSettings_.mode != CtAcquisitionMode::TimeSeries2D)
+        || std::any_of(motorAxes_.cbegin(), motorAxes_.cend(), [](const auto& axis) { return axis.active; })))
+    {
+        appendLog("S7 motion is active. Stop and verify standstill before closing.");
+        event->ignore();
+        return;
+    }
     writeStartupTrace(QStringLiteral("closeEvent enter"));
     saveSessionConfig();
     shutdownWorkers();
@@ -8325,6 +8725,7 @@ void MainWindow::shutdownWorkers()
     }
     shuttingDown_ = true;
 #ifdef CT_HAS_DCAM
+    if (gratingLink_) gratingLink_->cancel("XStream closing");
     if (cameraWorker_) cameraWorker_->requestShutdown();
 #endif
     if (cameraSnapThread_.joinable()) cameraSnapThread_.join();

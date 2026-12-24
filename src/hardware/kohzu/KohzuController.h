@@ -24,6 +24,7 @@ public slots:
     void clearAxes();
     void connectToController(const QString& host, quint16 port);
     void shutdown();
+    void setMotionEnabled(bool enabled);
     void jogRelativePulse(int axis, qint64 pulse, int speedTable, const QString& label);
     void moveAbsolutePulse(int axis, qint64 pulse, int speedTable, const QString& label);
     void configureSpeedTable(int axis, int speedTable, int startSpeedPps, int topSpeedPps,
@@ -42,6 +43,8 @@ public slots:
 
 signals:
     void connectionChanged(bool connected);
+    void motionFault(int axis, const QString& reason);
+    void profileChecked(int axis, bool ok, const QString& detail);
     void axisUpdated(int axis, qint64 positionPulse, const QString& statusRaw);
     void axisActiveChanged(int axis, bool active);
     void logMessage(const QString& text);
@@ -62,6 +65,11 @@ private:
         int accelPattern = 0;
     };
 
+    bool s7Session_ = false;
+    bool motionEnabled_ = false;
+    QSet<int> checkedProfiles_;
+    bool checkS7Profile(int axis);
+    bool allowS7Command(const QString& command);
     bool isConnected() const;
     void closeConnection();
     QString query(const QString& command, QString* error = nullptr, int timeoutMs = 1500);

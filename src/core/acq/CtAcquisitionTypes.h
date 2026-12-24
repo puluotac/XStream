@@ -60,10 +60,10 @@ struct CtAcquisitionSettings
     int tiffThreads = 16;
     PvcamCaptureSettings camera;
     AppConfig reconConfig;
-    double rPulsePerDeg = 1.0;
-    double yPulsePerUm = 1.0;
-    int rAxis = 17;
-    int yAxis = 3;
+    double rPulsePerDeg = 400.0;
+    double yPulsePerUm = 0.2;
+    int rAxis = 9;
+    int yAxis = 20;
 };
 
 // acquiredCount is the number already saved; reverse files retain ascending-angle numbering.

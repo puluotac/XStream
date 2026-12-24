@@ -1,3 +1,5 @@
+#include "hardware/kohzu/S7Axes.h"
+#include "hardware/kohzu/S5Axes.h"
 #include "hardware/kohzu/KohzuController.h"
 
 #include <cmath>
@@ -14,6 +16,30 @@ namespace ct
 
 namespace
 {
+
+struct AxisProfile
+{
+    bool valid = false;
+    const char* name = "";
+    double pulsePerUnit = 1.0;
+    double softMin = 0.0;
+    double softMax = 0.0;
+    int startPps = 0;
+    int topPps = 0;
+    int rampTicks = 0;
+    bool calibrated = false;
+};
+
+AxisProfile profileForAxis(int number)
+{
+    if (const auto* a = s7::find(number))
+        return {true, a->name, a->pulsePerUnit, a->softMin, a->softMax,
+            a->startPps, a->topPps, a->rampTicks, a->calibrated};
+    if (const auto* a = s5::find(number))
+        return {true, a->name, a->pulsePerUnit, a->softMin, a->softMax,
+            a->startPps, a->topPps, a->rampTicks, a->calibrated};
+    return {};
+}
 
 constexpr int kIdlePollMs = 1500;
 // Position/status polling is only used for UI feedback and motion-release
@@ -188,21 +214,88 @@ void KohzuController::clearAxes()
     }
 }
 
+void KohzuController::setMotionEnabled(bool enabled)
+{
+    motionEnabled_ = enabled && s7Session_ && isConnected();
+}
+
+bool KohzuController::checkS7Profile(int axis)
+{
+    const auto a = profileForAxis(axis);
+    if (!a.valid || !axes_.contains(axis)) return false;
+    const QString table = query(QString("RTB%1/0").arg(axis)).simplified();
+    const QString expected = QString("C RTB%1 0 %2 %3 %4 %4 2")
+        .arg(axis).arg(a.startPps).arg(a.topPps).arg(a.rampTicks);
+    bool ok = table.section(' ',0,7) == expected && table.split(' ').size() == 10;
+    // A reversal, compensation or feedback change invalidates the mapping.
+    for (int key : {7,11,13,41})
+    {
+        if (!ok) break;
+        ok = query(QString("RSY%1/%2").arg(axis).arg(key)).simplified()
+            == QString("C RSY%1 %2 0").arg(axis).arg(key);
+    }
+    if (ok) checkedProfiles_.insert(axis);
+    else checkedProfiles_.remove(axis);
+    emit profileChecked(axis, ok, table);
+    return ok;
+}
+
+bool KohzuController::allowS7Command(const QString& command)
+{
+    if (command == "IDN") return true;
+    static const QRegularExpression read("^([A-Z]{3})([0-9]+)(/.*)?$");
+    const auto parts = read.match(command);
+    const int axis = parts.captured(2).toInt();
+    const auto a = profileForAxis(axis);
+    if (!a.valid || !axes_.contains(axis)) return false;
+    const auto op = parts.captured(1);
+    const auto args = parts.captured(3);
+    if (op == "STR" || op == "RDP") return args.isEmpty();
+    if (op == "RTB") return args == "/0";
+    if (op == "RSY") return args == "/7" || args == "/11" || args == "/13" || args == "/41";
+    if (op == "STP") return args == "/0" && (motionEnabled_ || activeAxes_.contains(axis));
+    if (!motionEnabled_ || !activeAxes_.isEmpty() || !a.calibrated || !checkedProfiles_.contains(axis)
+        || (op != "APS" && op != "RPS")) return false;
+
+    static const QRegularExpression move("^/0/(-?[0-9]{1,9})/1$");
+    const auto match = move.match(args);
+    if (!match.hasMatch() || !checkS7Profile(axis)) return false;
+    const auto position = readAxisPositions({axis}, kPollAxisTimeoutMs);
+    if (!position.contains(axis)) return false;
+    const qint64 current = position.value(axis);
+    const qint64 target = match.captured(1).toLongLong() + (op == "RPS" ? current : 0);
+    // Only allow integer pulse positions that remain inside the physical
+    // envelope. V at ±1 degree is not an integer multiple of its EPICS MRES.
+    const qint64 low = static_cast<qint64>(std::ceil(a.softMin*a.pulsePerUnit));
+    const qint64 high = static_cast<qint64>(std::floor(a.softMax*a.pulsePerUnit));
+    if (current < low || current > high || target < low || target > high) return false;
+    const auto status = query(QString("STR%1").arg(axis)).simplified();
+    return QRegularExpression(QString("^C STR%1 0 0 [0-3] 0 0 [01]$").arg(axis)).match(status).hasMatch();
+}
+
 void KohzuController::connectToController(const QString& host, quint16 port)
 {
     closeConnection();
 
-    // Only the dedicated protocol test can connect to its local simulator.
-    if (QCoreApplication::applicationName() != QStringLiteral("ct_mosaic_motion_tests")
-        || host != QStringLiteral("127.0.0.1"))
+    const auto name = QCoreApplication::applicationName();
+    const bool legacyTest = name == "ct_mosaic_motion_tests" && host == "127.0.0.1";
+    const bool s7Test = name == "ct_s7_tests" && host == "127.0.0.1";
+    bool station = false;
+#ifdef CT_HAS_DCAM
+    station = name == "XStream_BL13HB_DCAM" && host == s7::host && port == s7::port
+        && !qEnvironmentVariableIsSet("CT_UI_SMOKE");
+#endif
+    if (!station && !s7Test && !legacyTest)
     {
         emit connectionChanged(false);
         emit logMessage(QStringLiteral("BL13HB OFFLINE: Kohzu connection blocked."));
         return;
     }
+    s7Session_ = station || s7Test;
+    idlePollTimer_.setInterval(s7Session_ ? 5000 : kIdlePollMs);
     socket_ = new QTcpSocket(this);
     socket_->setProxy(QNetworkProxy::NoProxy);
-    socket_->connectToHost(QHostAddress::LocalHost, port);
+    socket_->connectToHost(QHostAddress(host), port);
     if (!socket_->waitForConnected(kConnectTimeoutMs))
     {
         const QString error = socket_->errorString();
@@ -227,6 +320,12 @@ void KohzuController::connectToController(const QString& host, quint16 port)
         idn = query(QStringLiteral("IDN"), &idnError, kHandshakeTimeoutMs);
     }
 
+    if (s7Session_ && idn.simplified() != "C IDN ARIES 1 4 4")
+    {
+        emit logMessage("Kohzu identity mismatch: " + idn);
+        closeConnection();
+        return;
+    }
     bool controllerReady = !idn.isEmpty();
     if (controllerReady)
     {
@@ -259,6 +358,12 @@ void KohzuController::connectToController(const QString& host, quint16 port)
         return;
     }
 
+    if (s7Session_)
+    {
+        for (int axis : axes_)
+            checkS7Profile(axis);
+        if (!isConnected()) { closeConnection(); return; }
+    }
     emit connectionChanged(true);
     emit logMessage(QStringLiteral("Kohzu connected: %1:%2").arg(host).arg(port));
     speedTableCache_.clear();
@@ -271,9 +376,14 @@ void KohzuController::connectToController(const QString& host, quint16 port)
 
 void KohzuController::closeConnection()
 {
+    s7Session_ = false;
+    motionEnabled_ = false;
+    checkedProfiles_.clear();
+    lastKnownPosition_.clear();
     idlePollTimer_.stop();
     activePollTimer_.stop();
     const QList<int> activeAxes = activeAxes_.values();
+    if (!activeAxes.isEmpty()) emit connectionChanged(false);
     activeAxes_.clear();
     lastActivePosition_.clear();
     activeTargetPosition_.clear();
@@ -301,7 +411,7 @@ void KohzuController::closeConnection()
         delete socket_;
         socket_ = nullptr;
     }
-    emit connectionChanged(false);
+    if (activeAxes.isEmpty()) emit connectionChanged(false);
 }
 
 void KohzuController::shutdown()
@@ -330,7 +440,7 @@ void KohzuController::jogRelativePulse(int axis, qint64 pulse, int speedTable, c
         if (hasKnownPosition)
         {
             lastKnownPosition_[axis] = targetPulse;
-            emit axisUpdated(axis, targetPulse, QStringLiteral("Estimated after RPS; waiting for RDP refresh."));
+            if (!s7Session_) emit axisUpdated(axis, targetPulse, QStringLiteral("Estimated after RPS; waiting for RDP refresh."));
         }
         markAxisActive(axis, targetPulse, hasKnownPosition);
     }
@@ -364,7 +474,7 @@ void KohzuController::moveAbsolutePulse(int axis, qint64 pulse, int speedTable, 
     if (ok)
     {
         lastKnownPosition_[axis] = pulse;
-        emit axisUpdated(axis, pulse, QStringLiteral("Estimated after APS; waiting for RDP refresh."));
+        if (!s7Session_) emit axisUpdated(axis, pulse, QStringLiteral("Estimated after APS; waiting for RDP refresh."));
         markAxisActive(axis, pulse, true);
     }
     else
@@ -465,7 +575,7 @@ void KohzuController::configureSpeedTableAndMoveAbsolute(int axis, qint64 pulse,
             ? estimateMoveReleaseMs(pulse - previousPulse, topSpeedPps, accelTime10ms, decelTime10ms)
             : kDefaultActiveReleaseMs;
         lastKnownPosition_[axis] = pulse;
-        emit axisUpdated(axis, pulse, QStringLiteral("Estimated after APS; waiting for RDP refresh."));
+        if (!s7Session_) emit axisUpdated(axis, pulse, QStringLiteral("Estimated after APS; waiting for RDP refresh."));
         markAxisActive(axis, pulse, true, releaseAfterMs);
     }
     else
@@ -496,8 +606,13 @@ void KohzuController::recoverAfterInterruptedSession()
         return;
     }
 
-    emit logMessage(QStringLiteral("Kohzu recovery: issuing controlled stop after interrupted CT session."));
+    emit logMessage(s7Session_ ? "S7 recovery: checking idle axes." : "Kohzu recovery: issuing controlled stop.");
     const bool stopOk = [&]() {
+        if (s7Session_)
+        {
+            // Interrupted-session recovery only verifies standstill on BL13HB.
+            return true;
+        }
         activePollTimer_.stop();
         constexpr int kStopAttempts = 2;
         constexpr int kStopTimeoutMs = 4000;
@@ -626,7 +741,7 @@ void KohzuController::configureSpeedTableAndMoveRelative(int axis, qint64 pulse,
         if (hasKnownPosition)
         {
             lastKnownPosition_[axis] = targetPulse;
-            emit axisUpdated(axis, targetPulse, QStringLiteral("Estimated after RPS; waiting for RDP refresh."));
+            if (!s7Session_) emit axisUpdated(axis, targetPulse, QStringLiteral("Estimated after RPS; waiting for RDP refresh."));
         }
         markAxisActive(axis, targetPulse, hasKnownPosition, releaseAfterMs);
     }
@@ -665,6 +780,23 @@ void KohzuController::stopAxis(int axis, const QString& label)
 
 void KohzuController::stopAllAxes()
 {
+    if (s7Session_)
+    {
+        bool ok = motionEnabled_ || !activeAxes_.isEmpty();
+        if (ok)
+        {
+            for (int axis : axes_)
+            {
+                const auto profile = profileForAxis(axis);
+                if (!profile.valid || !profile.calibrated) continue;
+                const auto reply = query(QString("STP%1/0").arg(axis));
+                ok &= reply.simplified() == QString("C STP%1").arg(axis);
+            }
+        }
+        emit commandFinished("Kohzu stop all", ok, ok ? "S7 stop acknowledged" : "S7 stop not confirmed");
+        return;
+    }
+
     if (!isConnected())
     {
         emit commandFinished(QStringLiteral("Kohzu stop all"), false, QStringLiteral("Kohzu is not connected."));
@@ -723,6 +855,7 @@ void KohzuController::stopAllAxes()
 
 void KohzuController::pollAllAxes()
 {
+    if (socket_ && !isConnected()) { closeConnection(); return; }
     if (!idlePollingEnabled_)
     {
         return;
@@ -745,12 +878,17 @@ void KohzuController::pollAllAxesWithTimeout(int timeoutMs)
     {
         if (!positions.contains(axis))
         {
+            if (s7Session_)
+            {
+                checkedProfiles_.remove(axis);
+                emit profileChecked(axis, false, "No RDP. Reconnect S7.");
+            }
             continue;
         }
         const qint64 position = positions.value(axis);
         lastKnownPosition_[axis] = position;
         emit axisUpdated(axis, position, QStringLiteral("RDP"));
-        if (activeAxes_.contains(axis))
+        if (!s7Session_ && activeAxes_.contains(axis))
         {
             updateActiveAxisState(axis, position, QStringLiteral("RDP"));
         }
@@ -795,6 +933,7 @@ void KohzuController::pollActiveAxes()
 {
     if (!isConnected())
     {
+        if (s7Session_) { closeConnection(); return; }
         activePollTimer_.stop();
         return;
     }
@@ -810,6 +949,30 @@ void KohzuController::pollActiveAxes()
         // be released immediately instead of waiting the 15 s estimate.
         const bool positionRead = readAxis(axis, &position, &status, &readError,
             kPollAxisTimeoutMs, true);
+        if (s7Session_)
+        {
+            // A missing readback or an early stop must never release the next
+            // exposure. Require the requested count and clean, idle STR.
+            const auto state = QRegularExpression(QString("^C STR%1 ([0-2]) 0 [0-3] 0 0 [01]$").arg(axis))
+                .match(status.simplified());
+            const bool valid = positionRead && state.hasMatch();
+            const bool idle = valid && state.captured(1) == "0";
+            const bool onTarget = activeTargetPosition_.contains(axis)
+                && activeTargetPosition_.value(axis) == position;
+            if (!valid || (idle && !onTarget))
+            {
+                if (valid && QDateTime::currentMSecsSinceEpoch() - activeStartedMs_.value(axis) < 350)
+                    continue;
+                const QString reason = QString("S7 A%1 motion not verified. RDP %2, STR %3. Check stage before reconnecting.")
+                    .arg(axis).arg(positionRead ? QString::number(position) : "missing", status);
+                checkedProfiles_.remove(axis);
+                emit motionFault(axis, reason);
+                if (!idle && isConnected()) query(QString("STP%1/0").arg(axis));
+                motionEnabled_ = false;
+                closeConnection();
+                return;
+            }
+        }
         if (!positionRead)
         {
             const int missCount = activeReadMissCount_.value(axis, 0) + 1;
@@ -903,6 +1066,13 @@ QString KohzuController::query(const QString& command, QString* error, int timeo
         return {};
     }
 
+    if (s7Session_ && !allowS7Command(command))
+    {
+        if (error) *error = "S7 interlock: check motion enable, axis, RTB0, position and limits";
+        emit logMessage("Kohzu error: S7 rejected " + command);
+        return {};
+    }
+
     while (socket_->bytesAvailable() > 0)
     {
         socket_->readAll();
@@ -963,6 +1133,7 @@ QString KohzuController::query(const QString& command, QString* error, int timeo
         }
 
         response += socket_->readAll();
+        if (!response.contains('\n')) continue;
         lastResponseText = QString::fromLatin1(response).trimmed();
         const QString matchedResponse = findResponseForToken(lastResponseText, expectedToken);
         if (!matchedResponse.isEmpty())
@@ -1022,6 +1193,19 @@ bool KohzuController::waitForAxisIdle(int axis, int timeoutMs, QString* statusRa
 QString KohzuController::writeSpeedTable(int axis, int speedTable, int startSpeedPps,
     int topSpeedPps, int accelTime10ms, int decelTime10ms, int accelPattern, QString* error)
 {
+    if (s7Session_)
+    {
+        // Keep the stored profile intact, including its ramp and pattern.
+        const auto a = profileForAxis(axis);
+        if (!motionEnabled_ || !a.valid || !a.calibrated || speedTable != 0
+            || !checkedProfiles_.contains(axis) || !checkS7Profile(axis) || startSpeedPps != a.startPps || topSpeedPps != a.topPps
+            || accelTime10ms != a.rampTicks || decelTime10ms != a.rampTicks || accelPattern != 2)
+        {
+            if (error) *error = "S7: stored profile unavailable or different";
+            return {};
+        }
+        return QStringLiteral("C RTB%1 verified, using stored table 0").arg(axis);
+    }
     const QString command = QStringLiteral("WTB%1/%2/%3/%4/%5/%6/%7")
         .arg(axis)
         .arg(speedTable)
@@ -1104,7 +1288,7 @@ QHash<int, qint64> KohzuController::readAxisPositions(const QList<int>& axisList
     }
 
     static const QRegularExpression rdpPattern(
-        QStringLiteral("\\bC\\s+RDP(\\d+)\\s+(-?\\d+)\\b"),
+        QStringLiteral("^C\\s+RDP(\\d+)\\s+(-?\\d{1,9})$"),
         QRegularExpression::CaseInsensitiveOption);
     QStringList rawLines;
     for (int axis : axisList)

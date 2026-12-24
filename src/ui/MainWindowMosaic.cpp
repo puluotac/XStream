@@ -239,23 +239,17 @@ void MainWindow::setMosaicLocked(bool locked)
     ctStopButton_->setEnabled(locked && (mosaicRunning_ || ctRunning_));
     cameraSnapButton_->setEnabled(!locked);
     cameraLiveButton_->setEnabled(!locked);
-    for (auto it = motorAxes_.begin(); it != motorAxes_.end(); ++it)
-    {
-        const bool ready = !locked && motorConnected_ && !it->active && !ctHardwareStopPending_;
-        it->goButton->setEnabled(ready);
-        it->relativeMinusButton->setEnabled(ready && !motorSpeedMode_);
-        it->relativePlusButton->setEnabled(ready && !motorSpeedMode_);
-        it->baseSpeedSpin->setEnabled(!locked && motorSpeedMode_);
-        it->speedSpin->setEnabled(!locked && motorSpeedMode_);
-        it->accelSpin->setEnabled(!locked && motorSpeedMode_);
-    }
+    updateMotorUiEnabled();
 }
 void MainWindow::startMosaicAcquisition()
 {
+    if (gratingActive_) return;
     if (mosaicRunning_ || ctRunning_ || timingCalibrationRunning_ || controller_.isBusy())
     { appendLog("Finish active acquisition/reconstruction jobs before starting Mosaic preview."); return; }
     try
     {
+        if (!qEnvironmentVariableIsSet("CT_UI_SMOKE") && !motorArmed_)
+            throw std::runtime_error("S7 is read only. Verify the stage before enabling motion.");
         if (!motorConnected_ || !cameraWorker_ || ctHardwareStopPending_ || (ctRecoveryPending_ && !ctRecoveryConfirmed_))
             throw std::runtime_error("Hardware is not ready or recovery is pending.");
         const QString root = mosaicAcquisitionDirectory(ctSavePathEdit_->text());
@@ -327,15 +321,20 @@ void MainWindow::startMosaicFormalAcquisition()
 
 void MainWindow::beginFormal(const recovery::Inspection *resume,const QSet<int> &requested)
 {
+    if (gratingActive_) return;
     if (mosaicRunning_ || ctRunning_ || timingCalibrationRunning_ || mosaicRecoveringJobs_ || mosaicChecking_ ||
         mosaicReconBusy_ || shuttingDown_ ||
         (!resume && controller_.isBusy()))
     { appendLog("Finish active work before starting formal Mosaic CT."); return; }
     try {
+        if (!qEnvironmentVariableIsSet("CT_UI_SMOKE") && !motorArmed_)
+            throw std::runtime_error("S7 is read only. Verify the stage before enabling motion.");
         if (!motorConnected_ || !cameraWorker_ || !ctWriter_ || ctHardwareStopPending_ || (ctRecoveryPending_ && !ctRecoveryConfirmed_))
             throw std::runtime_error("Hardware is not ready or recovery is pending.");
         const QString root = resume ? resume->root : mosaicAcquisitionDirectory(ctSavePathEdit_->text());
         if (resume) applyRecoveryControls(resume->manifest);
+        if (mosaicFormalScanMode_->currentIndex() != 0 && !qEnvironmentVariableIsSet("CT_UI_SMOKE"))
+            throw std::runtime_error("S7 Fly is unavailable with the stored positioning profile.");
         for (const QString& axis : {QString("R"), QString("X0"), QString("X90"), QString("Z"), QString("Y")})
             if (!motorAxes_.contains(axis) || !motorAxes_[axis].hasPosition || motorAxes_[axis].active)
                 throw std::runtime_error("R/X0/X90/Z/Y positions must be known and idle.");
@@ -514,7 +513,7 @@ void MainWindow::advanceMosaicFormalPositioning()
             return;
         }
         const int basePps = int(std::clamp<qint64>(std::llround(a.baseSpeedSpin->value() * a.pulsePerUnit), 1, 2500000)); const int topPps = int(std::max<qint64>(2 * basePps, std::clamp<qint64>(std::llround(a.speedSpin->value() * a.pulsePerUnit), 2, 5000000))); const int acc = int(std::clamp<qint64>(std::llround(a.accelSpin->value() * 100), 1, 10000));
-        if (std::abs(target - a.currentValue) < 0.5 / a.pulsePerUnit) { mosaicVerifyingPosition_ = true; QMetaObject::invokeMethod(kohzuController_, "verifyAxisPosition", Qt::QueuedConnection, Q_ARG(int, a.axis), Q_ARG(qint64, mosaicPendingTargetPulse_), Q_ARG(qint64, 1), Q_ARG(QString, mosaicPendingLabel_ + " verify")); } else QMetaObject::invokeMethod(kohzuController_, "configureSpeedTableAndMoveAbsolute", Qt::QueuedConnection, Q_ARG(int, a.axis), Q_ARG(qint64, mosaicPendingTargetPulse_), Q_ARG(int, 8), Q_ARG(int, basePps), Q_ARG(int, topPps), Q_ARG(int, acc), Q_ARG(int, acc), Q_ARG(int, 2), Q_ARG(QString, mosaicPendingLabel_ + " speed"), Q_ARG(QString, mosaicPendingLabel_));
+        if (std::abs(target - a.currentValue) < 0.5 / a.pulsePerUnit) { mosaicVerifyingPosition_ = true; QMetaObject::invokeMethod(kohzuController_, "verifyAxisPosition", Qt::QueuedConnection, Q_ARG(int, a.axis), Q_ARG(qint64, mosaicPendingTargetPulse_), Q_ARG(qint64, 1), Q_ARG(QString, mosaicPendingLabel_ + " verify")); } else QMetaObject::invokeMethod(kohzuController_, "configureSpeedTableAndMoveAbsolute", Qt::QueuedConnection, Q_ARG(int, a.axis), Q_ARG(qint64, mosaicPendingTargetPulse_), Q_ARG(int, 0), Q_ARG(int, basePps), Q_ARG(int, topPps), Q_ARG(int, acc), Q_ARG(int, acc), Q_ARG(int, 2), Q_ARG(QString, mosaicPendingLabel_ + " speed"), Q_ARG(QString, mosaicPendingLabel_));
         return;
     }
     QString tileDir;
@@ -765,7 +764,7 @@ void MainWindow::moveMosaicPreviewAxis(const QString& axis, double target, const
         mosaicVerifyingPosition_=true;
         QMetaObject::invokeMethod(kohzuController_,"verifyAxisPosition",Qt::QueuedConnection,Q_ARG(int,a.axis),Q_ARG(qint64,mosaicPendingTargetPulse_),Q_ARG(qint64,1),Q_ARG(QString,label+" verify"));
     } else QMetaObject::invokeMethod(kohzuController_,"configureSpeedTableAndMoveAbsolute",Qt::QueuedConnection,
-        Q_ARG(int,a.axis),Q_ARG(qint64,mosaicPendingTargetPulse_),Q_ARG(int,8),Q_ARG(int,base),Q_ARG(int,top),Q_ARG(int,acc),Q_ARG(int,acc),Q_ARG(int,2),Q_ARG(QString,label+" speed"),Q_ARG(QString,label));
+        Q_ARG(int,a.axis),Q_ARG(qint64,mosaicPendingTargetPulse_),Q_ARG(int,0),Q_ARG(int,base),Q_ARG(int,top),Q_ARG(int,acc),Q_ARG(int,acc),Q_ARG(int,2),Q_ARG(QString,label+" speed"),Q_ARG(QString,label));
 }
 void MainWindow::returnMosaicPreviewToStart()
 {

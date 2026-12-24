@@ -13,6 +13,7 @@
 
 #include <QMainWindow>
 #include <QMap>
+#include <QSet>
 #include <QStringList>
 #include <QThread>
 #include <QThreadPool>
@@ -41,11 +42,13 @@ class QCloseEvent;
 class QListWidget;
 class QTimer;
 class QTabWidget;
+class QGroupBox;
 
 namespace ct
 {
 
 class ContrastHistogramWidget;
+class GratingLink;
 class ZoomPanImageView;
 
 class MainWindow : public QMainWindow
@@ -94,6 +97,16 @@ private:
     void browseCameraSaveDir();
     void browseCtSavePath();
     void startCameraWorker();
+    bool gratingActive_ = false;
+#ifdef CT_HAS_DCAM
+    GratingLink* gratingLink_ = nullptr;
+    QPushButton* gratingButton_ = nullptr;
+    QLabel* gratingStatus_ = nullptr;
+    void setupGratingLink(QGroupBox* cameraGroup);
+    void toggleGratingLink();
+    void lockForGrating(bool locked);
+    PvcamCaptureSettings gratingSettings_;
+#endif
     void snapCameraFrame();
     void toggleCameraLivePreview();
     void stopCameraLivePreview(bool restartAfterStop = false);
@@ -328,6 +341,9 @@ private:
     QThread kohzuThread_;
     KohzuController* kohzuController_ = nullptr;
     bool motorConnected_ = false;
+    bool motorArmed_ = false;
+    QPushButton* motorConnectButton_ = nullptr;
+    QPushButton* motorArmButton_ = nullptr;
     bool shuttingDown_ = false;
     bool ctRecoveryPending_ = false;
     bool ctRecoveryConfirmed_ = false;
@@ -617,6 +633,7 @@ private:
         QString unit;
         double currentValue = 0.0;
         bool hasPosition = false;
+        bool profileOk = false;
         double softMin = 0.0;
         double softMax = 0.0;
         QLabel* nameLabel = nullptr;
@@ -644,6 +661,20 @@ private:
     QWidget* motorSpeedHeader_ = nullptr;
     QPushButton* motorModeButton_ = nullptr;
     QPushButton* motorStopAllButton_ = nullptr;
+    QPushButton* s5MotorModeButton_ = nullptr;
+    QPushButton* s5MotorStopAllButton_ = nullptr;
+    QWidget* s7MotorMotionHeader_ = nullptr;
+    QWidget* s7MotorSpeedHeader_ = nullptr;
+    QPushButton* s7MotorModeButton_ = nullptr;
+    QPushButton* s7MotorStopAllButton_ = nullptr;
+    QWidget* s5MotorMotionHeader_ = nullptr;
+    QWidget* s5MotorSpeedHeader_ = nullptr;
+    QGroupBox* s7AxisGroup_ = nullptr;
+    QGroupBox* s5AxisGroup_ = nullptr;
+    QPushButton* motorS7BankButton_ = nullptr;
+    QPushButton* motorS5BankButton_ = nullptr;
+    QString activeMotorBank_ = QStringLiteral("S7");
+    QSet<QString> activeMotorAxisKeys_;
     bool motorSpeedMode_ = false;
     int ctSmokeAutostartAttempts_ = 0;
     bool ctSmokeParametersApplied_ = false;

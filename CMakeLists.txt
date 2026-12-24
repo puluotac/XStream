@@ -37,7 +37,7 @@ if(DCAM_SDK_ROOT)
     endforeach()
     set(BL13HB_VARIANT "DCAM")
     set(CAMERA_WORKER src/hardware/camera/DcamCameraWorker.cpp)
-    message(STATUS "BL13HB DCAM: ORCA-Flash4.0 V3, motor connections disabled")
+    message(STATUS "BL13HB DCAM: ORCA-Flash4.0 V3, S7 ARIES with stored table 0")
 else()
     set(BL13HB_VARIANT "offline")
     set(CAMERA_WORKER src/hardware/camera/PvcamCameraWorker.cpp)
@@ -155,11 +155,14 @@ add_library(ct_workstation_core STATIC
     src/core/io/FileProjectionSource.cpp
     src/core/io/ImageFileIo.h
     src/core/io/ImageFileIo.cpp
+    src/core/acq/GratingLink.h
+    src/core/acq/GratingLink.cpp
     src/hardware/camera/BoundedFrameQueue.h
     src/hardware/camera/BoundedFrameQueue.cpp
     src/hardware/camera/CameraFrame.h
     src/hardware/camera/PvcamCameraWorker.h
     ${CAMERA_WORKER}
+    src/hardware/kohzu/S7Axes.h
     src/hardware/kohzu/KohzuController.h
     src/hardware/kohzu/KohzuController.cpp
     src/core/preprocess/FbpFilter1D.h
@@ -265,6 +268,17 @@ target_link_libraries(ct_workstation_app
 )
 
 if (WIN32)
+    # Keep the application and CTest binaries runnable outside a developer shell.
+    if(TARGET opencv_world AND CMAKE_BUILD_TYPE STREQUAL "Release")
+        file(GLOB ct_cuda_runtime
+            "${CUDAToolkit_BIN_DIR}/x64/cufft64_*.dll" "${CUDAToolkit_BIN_DIR}/x64/cudart64_*.dll"
+            "${CUDAToolkit_BIN_DIR}/cufft64_*.dll" "${CUDAToolkit_BIN_DIR}/cudart64_*.dll")
+        add_custom_target(ct_runtime_dlls
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:opencv_world>"
+                ${ct_cuda_runtime} "$<TARGET_FILE_DIR:ct_workstation_core>"
+            VERBATIM)
+        add_dependencies(ct_workstation_core ct_runtime_dlls)
+    endif()
     get_target_property(QT_QMAKE_EXECUTABLE Qt6::qmake IMPORTED_LOCATION)
     if (QT_QMAKE_EXECUTABLE)
         get_filename_component(QT_BIN_DIR "${QT_QMAKE_EXECUTABLE}" DIRECTORY)
@@ -277,7 +291,6 @@ if (WIN32)
             add_custom_command(TARGET ct_workstation_app POST_BUILD
                 COMMAND "${WINDEPLOYQT_EXECUTABLE}"
                     --dir "$<TARGET_FILE_DIR:ct_workstation_app>"
-                    --no-compiler-runtime
                     --no-translations
                     --no-system-d3d-compiler
                     "$<TARGET_FILE:ct_workstation_app>"
@@ -289,6 +302,11 @@ if (WIN32)
 endif()
 
 enable_testing()
+
+add_executable(ct_grating_tests tests/grating_link_tests.cpp)
+target_link_libraries(ct_grating_tests PRIVATE ct_workstation_core Qt6::Core Qt6::Network)
+add_test(NAME ct_grating_tests COMMAND ct_grating_tests)
+set_tests_properties(ct_grating_tests PROPERTIES TIMEOUT 40)
 
 add_executable(ct_beam_quality_tests tests/beam_quality_tests.cpp)
 target_link_libraries(ct_beam_quality_tests PRIVATE ct_workstation_core Qt6::Core)
@@ -405,6 +423,11 @@ endif()
 add_executable(ct_mosaic tools/ct_mosaic.cpp)
 target_link_libraries(ct_mosaic PRIVATE ct_workstation_core Qt6::Core)
 add_test(NAME ct_mosaic_tests COMMAND ct_mosaic --test)
+add_executable(ct_s7_tests tests/s7_tests.cpp)
+target_link_libraries(ct_s7_tests PRIVATE ct_workstation_core Qt6::Core Qt6::Network)
+add_test(NAME ct_s7_tests COMMAND ct_s7_tests)
+set_tests_properties(ct_s7_tests PROPERTIES TIMEOUT 40)
+
 add_executable(ct_mosaic_motion_tests tests/mosaic_motion_tests.cpp)
 target_link_libraries(ct_mosaic_motion_tests PRIVATE ct_workstation_core Qt6::Core Qt6::Network)
 add_test(NAME ct_mosaic_motion_tests COMMAND ct_mosaic_motion_tests)

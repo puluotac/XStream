@@ -2,6 +2,7 @@
 // The Pvcam* value type names are retained for the shared acquisition pipeline.
 #include "hardware/camera/PvcamCameraWorker.h"
 #include "core/io/ImageFileIo.h"
+#include "core/acq/GratingLink.h"
 
 #include <QElapsedTimer>
 #include <QFileInfo>
@@ -476,6 +477,24 @@ void PvcamCameraWorker::beginPreparedCapture(const PvcamCaptureSettings& s)
     } catch (const std::exception& e) {
         emit cameraStateChanged("Error: " + QString::fromUtf8(e.what()));
         emit preparedCaptureReady(false, QString::fromUtf8(e.what()));
+    }
+}
+
+void PvcamCameraWorker::captureGratingFrame(const QString& path)
+{
+    try {
+        if (!preparedSession_ || stopRequested_.load()) fail("Grating capture not armed.");
+        auto& session = *preparedSession_;
+        session.start(true);
+        if (!session.next(stopRequested_, false)) fail("Exposure cancelled.");
+        const auto frame = session.copy(preparedFrameIndex_++);
+        session.stop();
+        if (stopRequested_.load()) fail("Grating capture cancelled.");
+        const auto error = GratingLink::publish(path, frame.image);
+        emit gratingFrameFinished(frame, error);
+    } catch (const std::exception& e) {
+        endPreparedCapture();
+        emit gratingFrameFinished(CameraFrame{}, QString::fromUtf8(e.what()));
     }
 }
 

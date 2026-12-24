@@ -120,6 +120,9 @@ public slots:
     void warmOpen();
     void startCapture(const ct::PvcamCaptureSettings& settings);
     void beginPreparedCapture(const ct::PvcamCaptureSettings& settings);
+#ifdef CT_HAS_DCAM
+    void captureGratingFrame(const QString& path);
+#endif
     void capturePreparedFrame(int frameCount = 1);
     void endPreparedCapture();
     void calibrateContinuousTiming(const ct::PvcamTimingCalibrationSettings& settings);
@@ -137,6 +140,9 @@ signals:
     void logMessage(const QString& text);
     void captureFinished(bool ok, const QString& message);
     void preparedCaptureReady(bool ok, const QString& message);
+#ifdef CT_HAS_DCAM
+    void gratingFrameFinished(const ct::CameraFrame& frame, const QString& error);
+#endif
     void preparedFrameBatchFinished(bool ok, const QString& message);
     void continuousCaptureStarted(bool ok, const QString& message);
     void continuousIntervalStrategyResolved(const QString& strategy, const QString& reason);
