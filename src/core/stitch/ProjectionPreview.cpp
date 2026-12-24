@@ -161,7 +161,7 @@ ProjectionPreviewResult stitchProjectionPreview(const QString& manifestPath,cons
         if(!flatRecord.value("COMPLETED").toBool())throw std::runtime_error((name+" preview flat is missing/incomplete; acquire a new preview with flats.").toStdString());
         QString flatPath=flatRecord.value("FILE").toString();if(QDir::isRelativePath(flatPath))flatPath=root.filePath(flatPath);
         auto flat=readImageFile(flatPath);
-        const bool rotate180 = phase==0; // BL13HB X0 exports ORCA frames rotated 180 degrees.
+        const bool rotate180 = true; // BL13HB ORCA TIFFs for both projection directions are rotated 180 degrees.
         if(rotate180){cv::Mat oriented;cv::flip(flat,oriented,-1);flat=std::move(oriented);}
         if(flat.type()!=CV_16UC1||flat.cols!=width||flat.rows!=height)throw std::runtime_error((name+" flat is missing or has incompatible dimensions/type.").toStdString());
         if(previewFlatIsDark(flat))throw std::runtime_error((name+" preview flat is nearly dark (at least 99% at or below 1024). Check beam and exposure.").toStdString());
@@ -198,8 +198,8 @@ ProjectionPreviewResult stitchProjectionPreview(const QString& manifestPath,cons
         const double cosine = sliceGeometry::detectorDirectionAtDegrees(startDeg).x;
         const double projected = std::abs(cosine) < 1e-12 ? 0. : cosine;
         constexpr double x0TilePlacementPerMotor = -1.;
-        constexpr double x90TilePlacementPerMotor = +1.;
-        const double zTilePlacementPerMotor = phase==0 ? +1. : -1.;
+        constexpr double x90TilePlacementPerMotor = -1.;
+        constexpr double zTilePlacementPerMotor = +1.;
         const double sx = (phase ? x90TilePlacementPerMotor : x0TilePlacementPerMotor) * projected;
         const double sz = zTilePlacementPerMotor;
         for(auto& t:tiles){t.nominal={t.motor.x*sx,t.motor.y*sz};t.pos=t.nominal;}
