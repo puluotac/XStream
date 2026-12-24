@@ -25,20 +25,20 @@ int main(int argc,char** argv){QCoreApplication app(argc,argv);try{
     cv::GaussianBlur(scene,scene,{0,0},1.1);cv::Mat raw;scene.convertTo(raw,CV_16U);
     constexpr int w=256,h=200,dx=179,dz=140;
     QJsonObject manifest{{"TYPE","CT_STREAM_MOSAIC_PREVIEW"},{"PIXEL_UM",0.65},{"IMAGE_WIDTH",w},{"IMAGE_HEIGHT",h},
-        {"X0_START_UM",0},{"X90_START_UM",0},{"Z_START_UM",0},{"X0_STEP_UM",dx*.65},{"X90_STEP_UM",-dx*.65},
+        {"X0_START_UM",0},{"X90_START_UM",0},{"Z_START_UM",0},{"X0_STEP_UM",dx*.65},{"X90_STEP_UM",dx*.65},
         {"Z_STEP_UM",-dz*.65},{"X0_COUNT",2},{"X90_COUNT",2},{"Z_COUNT",2},{"COMPLETED",true}};
     QJsonArray tiles;const int order[4][2]={{0,0},{1,0},{1,1},{0,1}};
-    // Opposite signed steps, same BL16U2 motor directions. The specimen
+    // Synthetic tiles follow the measured BL13HB directions. The specimen
     // has a small scale error and a lateral drift with height.
     auto sceneOrigin=[](int phase,int x,int z){
-        return cv::Point(250+(phase?1:-1)*x*(dx+2)+z,220-z*(dz-1)-x);
+        return cv::Point(250+(phase?1:-1)*x*(dx+2)+z,220+z*(dz-1)-x);
     };
     for(int phase=0;phase<2;++phase)for(int k=0;k<4;++k){int x=order[k][0],z=order[k][1];QString name=phase?"R90":"R0";
         QString path=QDir(root).filePath(name+QString("/tile_%1.tif").arg(k));
         // Actual step is slightly different from nominal, including cross-axis drift.
         require(writeImageFile(path,raw(cv::Rect(sceneOrigin(phase,x,z),cv::Size(w,h)))),"write synthetic tile");
         tiles.append(QJsonObject{{"PHASE",name},{"INDEX",phase*4+k+1},{"FILE",path},{"COMPLETED",true},
-            {"X_INDEX",x},{"Z_INDEX",z},{"X0_UM",x*dx*.65},{"X90_UM",-x*dx*.65},{"Z_UM",-z*dz*.65}});
+            {"X_INDEX",x},{"Z_INDEX",z},{"X0_UM",x*dx*.65},{"X90_UM",x*dx*.65},{"Z_UM",-z*dz*.65}});
     }
     QJsonObject flats;
     for(const auto& phase:{QString("R0"),QString("R90")}){QString flatPath=QDir(root).filePath(phase+"/Flat_0000001.tif");
@@ -51,8 +51,11 @@ int main(int argc,char** argv){QCoreApplication app(argc,argv);try{
     for(int phase=0;phase<2;++phase){const auto& report=result.maps[phase].report;
         std::cout<<QJsonDocument(report).toJson(QJsonDocument::Compact).toStdString()<<'\n';
         require(report.value("REGISTERED_EDGES").toInt()==4,"All four grid neighbors registered");
-        require(report.value("DIRECTION_SOURCE")=="fixed-BL16U2"&&!report.contains("X_SIGN")&&!report.contains("Z_SIGN"),
-                "Preview persisted motor calibration");
+        require(report.value("DIRECTION_SOURCE")=="BL13HB-measured-image-directions"
+                &&report.value("X0_TILE_PLACEMENT_PER_MOTOR").toDouble()==-1.
+                &&report.value("X90_TILE_PLACEMENT_PER_MOTOR").toDouble()==1.
+                &&report.value("Z_TILE_PLACEMENT_PER_MOTOR").toDouble()==-1.,
+                "Preview persisted BL13HB camera-coordinate mapping");
         require(report.value("FLAT_CORRECTION").toObject().value("APPLIED").toBool(),"Measured flat applied");
         auto positions=report.value("TILES").toArray();auto first=positions[0].toObject();
         for(int k=0;k<4;++k){auto t=positions[k].toObject();int x=order[k][0],z=order[k][1];
@@ -140,7 +143,7 @@ int main(int argc,char** argv){QCoreApplication app(argc,argv);try{
         require(report["REGISTERED_EDGES"].toInt()==0,"Blank texture produced a spurious match");
         require(std::abs(positions[1].toObject()["X_PX"].toDouble()-positions[0].toObject()["X_PX"].toDouble()-(phase?dx:-dx))<1e-6,
                 "Blank texture changed horizontal direction");
-        require(std::abs(positions[3].toObject()["Y_PX"].toDouble()-positions[0].toObject()["Y_PX"].toDouble()+dz)<1e-6,
+        require(std::abs(positions[3].toObject()["Y_PX"].toDouble()-positions[0].toObject()["Y_PX"].toDouble()-dz)<1e-6,
                 "Blank texture changed vertical direction");
     }
     // X0 and X90 are each measured at their own reference angle. With a
@@ -154,7 +157,7 @@ int main(int argc,char** argv){QCoreApplication app(argc,argv);try{
             const auto p = maps[phase].report["TILES"].toArray();
             const double shift = p[1].toObject()["X_PX"].toDouble() - p[0].toObject()["X_PX"].toDouble();
             require(std::abs(shift - (phase ? dx : -dx) * projected) < 1e-6, "Wrong off-axis preview displacement");
-            require(std::abs(p[3].toObject()["Y_PX"].toDouble()-p[0].toObject()["Y_PX"].toDouble()+dz)<1e-6,
+            require(std::abs(p[3].toObject()["Y_PX"].toDouble()-p[0].toObject()["Y_PX"].toDouble()-dz)<1e-6,
                     "Start angle affected preview Z");
             if (projected == 0) require(maps[phase].report["WIDTH"].toInt() == w, "Phantom preview column");
         }

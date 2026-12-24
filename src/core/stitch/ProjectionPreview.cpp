@@ -185,14 +185,19 @@ ProjectionPreviewResult stitchProjectionPreview(const QString& manifestPath,cons
         std::vector<std::pair<int,int>> neighbors;
         for(int i=0;i<int(tiles.size());++i)for(int j=i+1;j<int(tiles.size());++j)
             if(std::abs(tiles[i].ix-tiles[j].ix)+std::abs(tiles[i].iz-tiles[j].iz)==1)neighbors.emplace_back(i,j);
-        // R0 and R90 are acquired at start and start+90. Only the active
-        // horizontal motor changes, so both steps project by cos(start).
-        // Image matching may refine the overlap, never choose the axis signs.
+        // BL13HB preview placement follows the measured camera-coordinate
+        // directions. At R0, +X0 moves a feature right. At R90, +X90 moves
+        // it left. +Z moves a feature down. Tile origins move opposite to
+        // those feature shifts. Keep this preview calibration local because
+        // the formal CT mosaic still uses its separate BL16U2 calibration.
         const double startDeg = manifest.value("BEGINNING_ANGLE_DEG").toDouble();
         const double cosine = sliceGeometry::detectorDirectionAtDegrees(startDeg).x;
         const double projected = std::abs(cosine) < 1e-12 ? 0. : cosine;
-        const double sx = (phase ? sliceGeometry::x90Placement : sliceGeometry::x0Placement) * projected;
-        constexpr int sz = sliceGeometry::zPlacement;
+        constexpr double x0TilePlacementPerMotor = -1.;
+        constexpr double x90TilePlacementPerMotor = +1.;
+        constexpr double zTilePlacementPerMotor = -1.;
+        const double sx = (phase ? x90TilePlacementPerMotor : x0TilePlacementPerMotor) * projected;
+        constexpr double sz = zTilePlacementPerMotor;
         for(auto& t:tiles){t.nominal={t.motor.x*sx,t.motor.y*sz};t.pos=t.nominal;}
         auto render=[&](const std::vector<Edge>& edges,bool refined){double minx=std::min(0.,(nx-1)*xstep/pixel*sx),miny=std::min(0.,(nz-1)*zstep/pixel*sz);
             double maxx=std::max(0.,(nx-1)*xstep/pixel*sx)+width,maxy=std::max(0.,(nz-1)*zstep/pixel*sz)+height;
@@ -207,7 +212,10 @@ ProjectionPreviewResult stitchProjectionPreview(const QString& manifestPath,cons
                 edgeRecords.append(QJsonObject{{"A",tiles[e.a].id},{"B",tiles[e.b].id},{"ACCEPTED",e.accepted},{"NCC",e.score},{"RESIDUAL_PX",e.residual}});}
             ProjectionMap map;map.image=normalized(sum,weights);map.report={{"PHASE",name},{"PIXEL_UM",pixel},{"WIDTH",int(w)},{"HEIGHT",int(h)},
                 {"DISPLAY_SCALE",ds},{"TILE_WIDTH",width},{"TILE_HEIGHT",height},{"CAPTURED",int(tiles.size())},{"PLANNED",nx*nz},
-                {"DIRECTION_SOURCE","fixed-BL16U2"},
+                {"DIRECTION_SOURCE","BL13HB-measured-image-directions"},
+                {"X0_TILE_PLACEMENT_PER_MOTOR",x0TilePlacementPerMotor},
+                {"X90_TILE_PLACEMENT_PER_MOTOR",x90TilePlacementPerMotor},
+                {"Z_TILE_PLACEMENT_PER_MOTOR",zTilePlacementPerMotor},
                 {"FLAT_CORRECTION",flatReport},{"REGISTERED_EDGES",accepted},{"UNCERTAIN_EDGES",uncertain},{"REFINED",refined},{"TILES",records},{"EDGES",edgeRecords}};
             return std::make_pair(map,origin);
         };
