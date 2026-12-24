@@ -36,6 +36,11 @@ namespace ct
 {
 namespace
 {
+int mosaicPositionCount(int moveCount)
+{
+    return std::max(1, moveCount + 1);
+}
+
 QString mosaicAcquisitionDirectory(const QString& input)
 {
     const QString trimmed = input.trimmed();
@@ -95,13 +100,13 @@ QWidget *MainWindow::createMosaicPage()
     mosaicPixelSpin_->setToolTip(QStringLiteral("样品平面有效像素尺寸，供 Mosaic 预览、正式采集和重建使用。"));
     form->addRow(QStringLiteral("像素尺寸（μm/像素）"), mosaicPixelSpin_);
     form->addRow(new QLabel("One projection per position. Z uses the same origin, step and count in both phases. Signed steps define direction; odd Z rows run in reverse order.", page));
-    mosaicPreviewX0Start_ = real(-100000, 100000, 3, 0); mosaicPreviewX0Step_ = real(-100000, 100000, 3, 1000); mosaicPreviewX0Count_ = integer(1, 1000, 1);
-    mosaicPreviewX90Start_ = real(-100000, 100000, 3, 0); mosaicPreviewX90Step_ = real(-100000, 100000, 3, 1000); mosaicPreviewX90Count_ = integer(1, 1000, 1);
+    mosaicPreviewX0Start_ = real(-100000, 100000, 3, 0); mosaicPreviewX0Step_ = real(-100000, 100000, 3, 1000); mosaicPreviewX0Count_ = integer(0, 1000, 0);
+    mosaicPreviewX90Start_ = real(-100000, 100000, 3, 0); mosaicPreviewX90Step_ = real(-100000, 100000, 3, 1000); mosaicPreviewX90Count_ = integer(0, 1000, 0);
     mosaicPreviewZStart_ = real(-100000, 100000, 3, 0); mosaicPreviewZStep_ = real(-100000, 100000, 3, 1000); mosaicPreviewZCount_ = integer(1, 1000, 1);
     form->addRow(new QLabel("At R=0° (X0/Z map)", page));
-    form->addRow("X0 start (um)", mosaicPreviewX0Start_); form->addRow("X0 step (um, signed)", mosaicPreviewX0Step_); form->addRow("X0 positions", mosaicPreviewX0Count_);
+    form->addRow("X0 start (um)", mosaicPreviewX0Start_); form->addRow("X0 step (um, signed)", mosaicPreviewX0Step_); form->addRow("X0 moves from start", mosaicPreviewX0Count_);
     form->addRow(new QLabel("At R=90° (X90/Z map)", page));
-    form->addRow("X90 start (um)", mosaicPreviewX90Start_); form->addRow("X90 step (um, signed)", mosaicPreviewX90Step_); form->addRow("X90 positions", mosaicPreviewX90Count_);
+    form->addRow("X90 start (um)", mosaicPreviewX90Start_); form->addRow("X90 step (um, signed)", mosaicPreviewX90Step_); form->addRow("X90 moves from start", mosaicPreviewX90Count_);
     form->addRow(new QLabel("Shared height rows", page));
     form->addRow("Z start (um)", mosaicPreviewZStart_); form->addRow("Z step (um, signed)", mosaicPreviewZStep_); form->addRow("Z positions", mosaicPreviewZCount_);
     mosaicPreviewPlanLabel_ = new QLabel(page);
@@ -157,7 +162,7 @@ QWidget *MainWindow::createMosaicPage()
     QDialog dialog(this); dialog.setWindowTitle("Mosaic preview positions (no motion)");
     auto *layout = new QVBoxLayout(&dialog);
     auto *note = new QLabel("Targets are absolute positions entered in the preview page. Signed steps control direction; Z rows are shared and serpentine.", &dialog); note->setWordWrap(true); layout->addWidget(note);
-    const int nx0 = mosaicPreviewX0Count_->value(), nx90 = mosaicPreviewX90Count_->value(), nz = mosaicPreviewZCount_->value();
+    const int nx0 = mosaicPositionCount(mosaicPreviewX0Count_->value()), nx90 = mosaicPositionCount(mosaicPreviewX90Count_->value()), nz = mosaicPreviewZCount_->value();
     auto *table = new QTableWidget(nx0 * nz + nx90 * nz, 7, &dialog);
     table->setHorizontalHeaderLabels({"Index", "Phase", "X index", "Z index", "R deg", "Transverse um", "Z um"}); table->setEditTriggers(QAbstractItemView::NoEditTriggers);
     int row = 0;
@@ -178,7 +183,7 @@ MosaicConfig MainWindow::mosaicConfigFromUi() const
     if (mosaicReconRadius_) c.reconstructionRadiusPx=mosaicReconRadius_->value();
     c.flatMoveUm = mosaicFormalFlatMove_->value();
     c.flatCount = mosaicFormalFlatCount_->value();
-    c.previewX0StartUm = mosaicPreviewX0Start_->value(); c.previewX0StepUm = mosaicPreviewX0Step_->value(); c.previewX0Count = mosaicPreviewX0Count_->value(); c.previewX90StartUm = mosaicPreviewX90Start_->value(); c.previewX90StepUm = mosaicPreviewX90Step_->value(); c.previewX90Count = mosaicPreviewX90Count_->value(); c.previewZStartUm = mosaicPreviewZStart_->value(); c.previewZStepUm = mosaicPreviewZStep_->value(); c.previewZCount = mosaicPreviewZCount_->value(); return c;
+    c.previewX0StartUm = mosaicPreviewX0Start_->value(); c.previewX0StepUm = mosaicPreviewX0Step_->value(); c.previewX0Count = mosaicPositionCount(mosaicPreviewX0Count_->value()); c.previewX90StartUm = mosaicPreviewX90Start_->value(); c.previewX90StepUm = mosaicPreviewX90Step_->value(); c.previewX90Count = mosaicPositionCount(mosaicPreviewX90Count_->value()); c.previewZStartUm = mosaicPreviewZStart_->value(); c.previewZStepUm = mosaicPreviewZStep_->value(); c.previewZCount = mosaicPreviewZCount_->value(); return c;
 }
 void MainWindow::applyMosaicConfig(const MosaicConfig &c)
 {
@@ -188,12 +193,12 @@ void MainWindow::applyMosaicConfig(const MosaicConfig &c)
     mosaicFormalFlatMove_->setValue(c.flatMoveUm);
     mosaicFormalFlatCount_->setValue(c.flatCount);
     if (!mosaicPreviewX0Start_) return;
-    mosaicPreviewX0Start_->setValue(c.previewX0StartUm); mosaicPreviewX0Step_->setValue(c.previewX0StepUm); mosaicPreviewX0Count_->setValue(c.previewX0Count); mosaicPreviewX90Start_->setValue(c.previewX90StartUm); mosaicPreviewX90Step_->setValue(c.previewX90StepUm); mosaicPreviewX90Count_->setValue(c.previewX90Count); mosaicPreviewZStart_->setValue(c.previewZStartUm); mosaicPreviewZStep_->setValue(c.previewZStepUm); mosaicPreviewZCount_->setValue(c.previewZCount); updateMosaicPlan();
+    mosaicPreviewX0Start_->setValue(c.previewX0StartUm); mosaicPreviewX0Step_->setValue(c.previewX0StepUm); mosaicPreviewX0Count_->setValue(std::max(0,c.previewX0Count-1)); mosaicPreviewX90Start_->setValue(c.previewX90StartUm); mosaicPreviewX90Step_->setValue(c.previewX90StepUm); mosaicPreviewX90Count_->setValue(std::max(0,c.previewX90Count-1)); mosaicPreviewZStart_->setValue(c.previewZStartUm); mosaicPreviewZStep_->setValue(c.previewZStepUm); mosaicPreviewZCount_->setValue(c.previewZCount); updateMosaicPlan();
 }
 void MainWindow::updateMosaicPlan()
 {
     if (!mosaicPreviewPlanLabel_) return;
-    const int n0 = mosaicPreviewX0Count_->value() * mosaicPreviewZCount_->value(), n90 = mosaicPreviewX90Count_->value() * mosaicPreviewZCount_->value();
+    const int n0 = mosaicPositionCount(mosaicPreviewX0Count_->value()) * mosaicPreviewZCount_->value(), n90 = mosaicPositionCount(mosaicPreviewX90Count_->value()) * mosaicPreviewZCount_->value();
     const auto c=mosaicConfigFromUi();
     const int height=cameraRoiHeightSpin_->value();
     const auto plan=mosaicCoveragePlan(c,cameraRoiWidthSpin_->value(),height);
@@ -257,8 +262,9 @@ void MainWindow::startMosaicAcquisition()
         for (const QString& name : axes)
             if (!motorAxes_.contains(name) || !motorAxes_[name].hasPosition || motorAxes_[name].active)
                 throw std::runtime_error("R/X0/X90/Z/Y positions must be known and idle.");
-        const int total = mosaicPreviewX0Count_->value() * mosaicPreviewZCount_->value()
-                        + mosaicPreviewX90Count_->value() * mosaicPreviewZCount_->value();
+        const int nx0=mosaicPositionCount(mosaicPreviewX0Count_->value());
+        const int nx90=mosaicPositionCount(mosaicPreviewX90Count_->value());
+        const int total = nx0 * mosaicPreviewZCount_->value() + nx90 * mosaicPreviewZCount_->value();
         if (total <= 0 || total > 10000) throw std::runtime_error("Preview grid is invalid.");
         auto check = [&](const QString& axis, double start, double step, int count) {
             const auto& a = motorAxes_[axis];
@@ -266,8 +272,8 @@ void MainWindow::startMosaicAcquisition()
             if (start < a.softMin || start > a.softMax || end < a.softMin || end > a.softMax)
                 throw std::runtime_error(QString("%1 preview range exceeds travel limits.").arg(axis).toStdString());
         };
-        check("X0", mosaicPreviewX0Start_->value(), mosaicPreviewX0Step_->value(), mosaicPreviewX0Count_->value());
-        check("X90", mosaicPreviewX90Start_->value(), mosaicPreviewX90Step_->value(), mosaicPreviewX90Count_->value());
+        check("X0", mosaicPreviewX0Start_->value(), mosaicPreviewX0Step_->value(), nx0);
+        check("X90", mosaicPreviewX90Start_->value(), mosaicPreviewX90Step_->value(), nx90);
         check("Z", mosaicPreviewZStart_->value(), mosaicPreviewZStep_->value(), mosaicPreviewZCount_->value());
         const auto& r = motorAxes_["R"];
         const double begin = ctBeginningAngleSpin_->value();
@@ -300,15 +306,15 @@ void MainWindow::startMosaicAcquisition()
             {"SOFTWARE_VERSION", QStringLiteral(CT_STREAM_VERSION)}, {"BEGINNING_ANGLE_DEG", begin},
             {"PIXEL_UM", mosaicPixelSpin_->value()}, {"RETURN_TO_START", "pending"},
             {"IMAGE_WIDTH", cameraRoiWidthSpin_->value()}, {"IMAGE_HEIGHT", cameraRoiHeightSpin_->value()},
-            {"X0_START_UM", mosaicPreviewOriginX0_}, {"X0_STEP_UM", mosaicPreviewX0Step_->value()}, {"X0_COUNT", mosaicPreviewX0Count_->value()},
-            {"X90_START_UM", mosaicPreviewOriginX90_}, {"X90_STEP_UM", mosaicPreviewX90Step_->value()}, {"X90_COUNT", mosaicPreviewX90Count_->value()},
+            {"X0_START_UM", mosaicPreviewOriginX0_}, {"X0_STEP_UM", mosaicPreviewX0Step_->value()}, {"X0_COUNT", nx0},
+            {"X90_START_UM", mosaicPreviewOriginX90_}, {"X90_STEP_UM", mosaicPreviewX90Step_->value()}, {"X90_COUNT", nx90},
             {"Z_START_UM", mosaicPreviewOriginZ_}, {"Z_STEP_UM", mosaicPreviewZStep_->value()}, {"Z_COUNT", mosaicPreviewZCount_->value()},
             {"COMPLETED", false}};
         if (!writeMosaicPreviewManifest(false)) return;
         writeCtRecoveryState("RUNNING", "Mosaic preview positioning started.");
         setMosaicLocked(true);
         ctStatusLabel_->setText(QString("Mosaic preview 0/%1").arg(total));
-        appendLog(QString("Mosaic projection preview started: %1 positions (R=0 and R=90), one TIFF per position plus one flat per direction.").arg(total));
+        appendLog(QString("Mosaic projection preview started: %1 positions (R=0 and R=90), including each start position, one TIFF per position plus one flat per direction.").arg(total));
         advanceMosaicPreview();
     }
     catch (const std::exception& e) { appendLog("Mosaic preview start failed: " + QString::fromUtf8(e.what())); }
@@ -345,7 +351,7 @@ void MainWindow::beginFormal(const recovery::Inspection *resume,const QSet<int> 
                 mosaicResumeChecks_.append({axis,qint64(std::llround(a.currentValue*a.pulsePerUnit))});
             }
         }
-        const int nx0 = mosaicPreviewX0Count_->value(), nx90 = mosaicPreviewX90Count_->value(), nz = mosaicPreviewZCount_->value();
+        const int nx0 = mosaicPositionCount(mosaicPreviewX0Count_->value()), nx90 = mosaicPositionCount(mosaicPreviewX90Count_->value()), nz = mosaicPreviewZCount_->value();
         mosaicFormalTotalTiles_ = nx0 * nx90 * nz;
         if (mosaicFormalTotalTiles_ <= 0 || mosaicFormalTotalTiles_ > 10000) throw std::runtime_error("Formal Mosaic grid is invalid.");
         auto check = [&](const QString& axis, double start, double step, int count) {
@@ -439,7 +445,7 @@ void MainWindow::beginFormal(const recovery::Inspection *resume,const QSet<int> 
 void MainWindow::nextMosaicOrdinal()
 {
     ++mosaicFormalIndex_;
-    const int nx=mosaicPreviewX0Count_->value(),ny=mosaicPreviewX90Count_->value();
+    const int nx=mosaicPositionCount(mosaicPreviewX0Count_->value()),ny=mosaicPositionCount(mosaicPreviewX90Count_->value());
     mosaicFormalXIndex_=mosaicFormalIndex_%nx;
     mosaicFormalX90Index_=mosaicFormalIndex_/nx%ny;
     mosaicFormalZIndex_=mosaicFormalIndex_/nx/ny;
@@ -468,7 +474,7 @@ void MainWindow::advanceMosaicFormalPositioning()
         }
         return;
     }
-    const int nx0 = mosaicPreviewX0Count_->value(), nx90 = mosaicPreviewX90Count_->value(), nz = mosaicPreviewZCount_->value();
+    const int nx0 = mosaicPositionCount(mosaicPreviewX0Count_->value()), nx90 = mosaicPositionCount(mosaicPreviewX90Count_->value()), nz = mosaicPreviewZCount_->value();
     if (mosaicPositionStage_<=0 && mosaicFormalRecord_.contains("PENDING_RETAKES")) {
         const auto pending=mosaicFormalRecord_.value("PENDING_RETAKES").toArray();
         while (mosaicFormalZIndex_<nz &&
@@ -653,7 +659,7 @@ void MainWindow::finishMosaicFormalTile(bool ok, const QString& message)
 void MainWindow::advanceMosaicPreview()
 {
     if (!mosaicRunning_ || !mosaicPreviewMode_ || ctRunning_ || mosaicPreviewCapturePending_ || !mosaicPendingAxis_.isEmpty()) return;
-    const int xCount = mosaicPreviewPhase_ == 0 ? mosaicPreviewX0Count_->value() : mosaicPreviewX90Count_->value();
+    const int xCount = mosaicPositionCount(mosaicPreviewPhase_ == 0 ? mosaicPreviewX0Count_->value() : mosaicPreviewX90Count_->value());
     const QString xAxis = mosaicPreviewPhase_ == 0 ? QStringLiteral("X0") : QStringLiteral("X90");
     if (mosaicPreviewZIndex_ >= mosaicPreviewZCount_->value()) {
         if (mosaicPreviewPhase_ == 0) { mosaicPreviewPhase_ = 1; mosaicPreviewInitStage_ = 0; mosaicPreviewFlatStage_ = 0; mosaicPreviewZIndex_ = 0; mosaicPreviewXIndex_ = 0; mosaicPositionStage_ = 0; advanceMosaicPreview(); return; }
@@ -708,7 +714,7 @@ void MainWindow::advanceMosaicPreview()
     tile["X_INDEX"] = (mosaicPreviewZIndex_ & 1) ? xCount - 1 - mosaicPreviewXIndex_ : mosaicPreviewXIndex_;
     tile["Z_INDEX"] = mosaicPreviewZIndex_;
     mosaicPreviewTiles_.append(tile); if (!writeMosaicPreviewManifest(false)) return;
-    ctStatusLabel_->setText(QString("Mosaic preview %1/%2: exposure").arg(mosaicPreviewIndex_ + 1).arg(mosaicPreviewX0Count_->value() * mosaicPreviewZCount_->value() + mosaicPreviewX90Count_->value() * mosaicPreviewZCount_->value()));
+    ctStatusLabel_->setText(QString("Mosaic preview %1/%2: exposure").arg(mosaicPreviewIndex_ + 1).arg(mosaicPositionCount(mosaicPreviewX0Count_->value()) * mosaicPreviewZCount_->value() + mosaicPositionCount(mosaicPreviewX90Count_->value()) * mosaicPreviewZCount_->value()));
     captureMosaicPreviewFrame(tile["FILE"].toString());
 }
 
@@ -812,7 +818,7 @@ void MainWindow::finishMosaicPreviewCapture(bool ok, const QString& message)
         advanceMosaicPreview();return;
     }
     mosaicPreviewTiles_.last()["COMPLETED"] = true; ++mosaicPreviewIndex_; ++mosaicPreviewXIndex_;
-    const int xCount = mosaicPreviewPhase_ == 0 ? mosaicPreviewX0Count_->value() : mosaicPreviewX90Count_->value();
+    const int xCount = mosaicPositionCount(mosaicPreviewPhase_ == 0 ? mosaicPreviewX0Count_->value() : mosaicPreviewX90Count_->value());
     if (mosaicPreviewXIndex_ >= xCount) { mosaicPreviewXIndex_ = 0; ++mosaicPreviewZIndex_; }
     mosaicPositionStage_ = 0; mosaicPendingAxis_.clear(); mosaicPendingLabel_.clear(); if (!writeMosaicPreviewManifest(false)) return;
     requestProjectionStitch(QDir(mosaicRoot_).filePath("mosaic_preview_manifest.json"), false);
@@ -892,7 +898,7 @@ void MainWindow::runMosaicAcquisitionSmoke()
     if (qEnvironmentVariableIsSet("CT_MOSAIC_TEST_RECOVER")) {runResumeAcquisitionSmoke();return;}
     const QString root = qEnvironmentVariable("CT_MOSAIC_ACQUISITION_TEST");
     mosaicRoot_ = root;
-    mosaicPreviewX0Count_->setValue(2); mosaicPreviewX90Count_->setValue(2); mosaicPreviewZCount_->setValue(qEnvironmentVariable("CT_MOSAIC_TEST_Z")=="1"?1:2);
+    mosaicPreviewX0Count_->setValue(1); mosaicPreviewX90Count_->setValue(1); mosaicPreviewZCount_->setValue(qEnvironmentVariable("CT_MOSAIC_TEST_Z")=="1"?1:2);
     const bool flyTest = qEnvironmentVariable("CT_MOSAIC_TEST_MODE") == "fly";
     mosaicFormalScanMode_->setCurrentIndex(flyTest ? 1 : 0);
     if (mosaicFormalFlatGap_->isHidden() != flyTest || mosaicFormalFlyFlatCount_->isHidden() == flyTest) {

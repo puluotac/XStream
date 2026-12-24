@@ -72,8 +72,8 @@ void MainWindow::applyRecoveryControls(const QJsonObject &m)
     real(mosaicPreviewX0Step_,m["X0_STEP_UM"]);
     real(mosaicPreviewX90Step_,m["X90_STEP_UM"]);
     real(mosaicPreviewZStep_,m["Z_STEP_UM"]);
-    integer(mosaicPreviewX0Count_,m["X0_COUNT"]);
-    integer(mosaicPreviewX90Count_,m["X90_COUNT"]);
+    integer(mosaicPreviewX0Count_,m["X0_COUNT"].toInt()-1);
+    integer(mosaicPreviewX90Count_,m["X90_COUNT"].toInt()-1);
     integer(mosaicPreviewZCount_,m["Z_COUNT"]);
     integer(mosaicFormalProjectionCount_,m["PROJECTION_COUNT"]);
     integer(ctProjectionNumSpin_,m["PROJECTION_COUNT"]);

@@ -75,7 +75,7 @@ void MainWindow::runProjectionPreviewSmoke(){
         motorAxes_["Y"].currentValue=100;
         mosaicPreviewX0Start_->setValue(123);mosaicPreviewX90Start_->setValue(456);mosaicPreviewZStart_->setValue(789);
         mosaicPreviewX0Step_->setValue(100);mosaicPreviewX90Step_->setValue(-100);mosaicPreviewZStep_->setValue(-80);
-        mosaicPreviewX0Count_->setValue(2);mosaicPreviewX90Count_->setValue(2);mosaicPreviewZCount_->setValue(2);
+        mosaicPreviewX0Count_->setValue(3);mosaicPreviewX90Count_->setValue(3);mosaicPreviewZCount_->setValue(1);
         mosaicFormalFlatMove_->setValue(mode=="zero"?0:mode=="limits"?150000:-50);
         ctBeginningAngleSpin_->setValue(12.5);cameraRoiWidthSpin_->setValue(256);cameraRoiHeightSpin_->setValue(200);
         cameraRoiXSpin_->setValue(0);cameraRoiYSpin_->setValue(0);mosaicPixelSpin_->setValue(0.65);
@@ -97,6 +97,7 @@ void MainWindow::runProjectionPreviewSmoke(){
             else if(mode!="ok"&&mode!="clipped")ok=!mosaicPreviewRecord_.value("COMPLETED").toBool()&&mosaicPreviewTiles_.isEmpty();
             else{
                 ok=mosaicPreviewRecord_.value("COMPLETED").toBool()&&mosaicPreviewTiles_.size()==8&&flats.size()==2&&motorAxes_["Y"].currentValue==100;
+                ok=ok&&mosaicPreviewRecord_.value("X0_COUNT").toInt()==4&&mosaicPreviewRecord_.value("X90_COUNT").toInt()==4;
                 ok=ok&&mosaicPreviewRecord_.value("PIXEL_UM").toDouble()==0.65;
                 ok=ok&&mosaicConfigFromUi().pixelUm==0.65&&pixelSpin_->value()==1.3;
                 int exposures=0,flatCount=0;

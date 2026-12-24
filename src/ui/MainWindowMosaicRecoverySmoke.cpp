@@ -260,7 +260,7 @@ void MainWindow::runResumeAcquisitionSmoke()
         ctProjectionNumSpin_->setValue(8);
         ctFlyAllowedBlurSpin_->setValue(.1);
         mosaicFormalProjectionCount_->setValue(8);
-        mosaicPreviewX0Count_->setValue(2);mosaicPreviewX90Count_->setValue(2);mosaicPreviewZCount_->setValue(1);
+        mosaicPreviewX0Count_->setValue(1);mosaicPreviewX90Count_->setValue(1);mosaicPreviewZCount_->setValue(1);
         mosaicPreviewX0Start_->setValue(50);mosaicPreviewX90Start_->setValue(60);mosaicPreviewZStart_->setValue(10);
         mosaicPreviewX0Step_->setValue(-10);mosaicPreviewX90Step_->setValue(10);
         mosaicFormalScanMode_->setCurrentIndex(fly?1:0);
