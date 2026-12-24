@@ -97,7 +97,7 @@ void blend(cv::Mat& sum,cv::Mat& weights,const cv::Mat& image,cv::Point2d positi
 }
 cv::Mat normalized(const cv::Mat& sum,const cv::Mat& weights){cv::Mat out;cv::divide(sum,cv::max(weights,1e-8),out);return out;}
 // Stream 16-bit TIFF rows with a bounded 256 MiB source cache and a 512-row output band.
-void saveMap(const QString& path,const std::vector<Tile>& tiles,cv::Point2d origin,cv::Size size,const cv::Mat& gain,const std::atomic_bool& cancel){
+void saveMap(const QString& path,const std::vector<Tile>& tiles,cv::Point2d origin,cv::Size size,const cv::Mat& gain,bool rotate180,const std::atomic_bool& cancel){
     quint64 bytes=quint64(size.width)*size.height*2;
     if(bytes>std::numeric_limits<quint32>::max()-4096)throw std::runtime_error("Preview map exceeds classic TIFF 4 GiB limit; reduce grid size.");
     QSaveFile file(path);if(!file.open(QIODevice::WriteOnly))throw std::runtime_error("Cannot open overview TIFF.");
@@ -117,6 +117,7 @@ void saveMap(const QString& path,const std::vector<Tile>& tiles,cv::Point2d orig
             check(cancel);cv::Mat raw;auto cached=cache.find(t.file);
             if(cached!=cache.end())raw=cached->second;
             else {raw=readImageFile(t.file);if(raw.empty())throw std::runtime_error("Cannot read source tile during export.");
+                if(rotate180){cv::Mat oriented;cv::flip(raw,oriented,-1);raw=std::move(oriented);}
                 raw=flatCorrect(raw,gain);
                 size_t bytes=raw.total()*raw.elemSize();
                 if(cacheBytes+bytes<=256ULL*1024*1024){cache[t.file]=raw;cacheBytes+=bytes;}}
@@ -160,6 +161,8 @@ ProjectionPreviewResult stitchProjectionPreview(const QString& manifestPath,cons
         if(!flatRecord.value("COMPLETED").toBool())throw std::runtime_error((name+" preview flat is missing/incomplete; acquire a new preview with flats.").toStdString());
         QString flatPath=flatRecord.value("FILE").toString();if(QDir::isRelativePath(flatPath))flatPath=root.filePath(flatPath);
         auto flat=readImageFile(flatPath);
+        const bool rotate180 = phase==0; // BL13HB X0 exports ORCA frames rotated 180 degrees.
+        if(rotate180){cv::Mat oriented;cv::flip(flat,oriented,-1);flat=std::move(oriented);}
         if(flat.type()!=CV_16UC1||flat.cols!=width||flat.rows!=height)throw std::runtime_error((name+" flat is missing or has incompatible dimensions/type.").toStdString());
         if(previewFlatIsDark(flat))throw std::runtime_error((name+" preview flat is nearly dark (at least 99% at or below 1024). Check beam and exposure.").toStdString());
         const double flatMean=cv::mean(flat)[0];
@@ -179,6 +182,7 @@ ProjectionPreviewResult stitchProjectionPreview(const QString& manifestPath,cons
             t.iz=o.value("Z_INDEX").toInt(nz==1?0:int(std::llround(t.motor.y*pixel/zstep)));
             if(t.ix<0||t.ix>=nx||t.iz<0||t.iz>=nz)throw std::runtime_error("Tile index is outside preview grid.");
             check(cancel);auto raw=readImageFile(t.file);if(raw.cols!=width||raw.rows!=height||raw.type()!=CV_16UC1)throw std::runtime_error("Preview tile missing, inconsistent size, or not grayscale uint16.");
+            if(rotate180){cv::Mat oriented;cv::flip(raw,oriented,-1);raw=std::move(oriented);}
             cv::Mat resized;cv::resize(flatCorrect(raw,gain),resized,cv::Size(cvRound(width*scale),cvRound(height*scale)),0,0,cv::INTER_AREA);resized.convertTo(t.small,CV_32F);tiles.push_back(std::move(t));
         }
         if(tiles.empty())continue;
@@ -195,9 +199,9 @@ ProjectionPreviewResult stitchProjectionPreview(const QString& manifestPath,cons
         const double projected = std::abs(cosine) < 1e-12 ? 0. : cosine;
         constexpr double x0TilePlacementPerMotor = -1.;
         constexpr double x90TilePlacementPerMotor = +1.;
-        constexpr double zTilePlacementPerMotor = -1.;
+        const double zTilePlacementPerMotor = phase==0 ? +1. : -1.;
         const double sx = (phase ? x90TilePlacementPerMotor : x0TilePlacementPerMotor) * projected;
-        constexpr double sz = zTilePlacementPerMotor;
+        const double sz = zTilePlacementPerMotor;
         for(auto& t:tiles){t.nominal={t.motor.x*sx,t.motor.y*sz};t.pos=t.nominal;}
         auto render=[&](const std::vector<Edge>& edges,bool refined){double minx=std::min(0.,(nx-1)*xstep/pixel*sx),miny=std::min(0.,(nz-1)*zstep/pixel*sz);
             double maxx=std::max(0.,(nx-1)*xstep/pixel*sx)+width,maxy=std::max(0.,(nz-1)*zstep/pixel*sz)+height;
@@ -213,6 +217,7 @@ ProjectionPreviewResult stitchProjectionPreview(const QString& manifestPath,cons
             ProjectionMap map;map.image=normalized(sum,weights);map.report={{"PHASE",name},{"PIXEL_UM",pixel},{"WIDTH",int(w)},{"HEIGHT",int(h)},
                 {"DISPLAY_SCALE",ds},{"TILE_WIDTH",width},{"TILE_HEIGHT",height},{"CAPTURED",int(tiles.size())},{"PLANNED",nx*nz},
                 {"DIRECTION_SOURCE","BL13HB-measured-image-directions"},
+                {"IMAGE_ORIENTATION",rotate180?"rotated-180":"unchanged"},
                 {"X0_TILE_PLACEMENT_PER_MOTOR",x0TilePlacementPerMotor},
                 {"X90_TILE_PLACEMENT_PER_MOTOR",x90TilePlacementPerMotor},
                 {"Z_TILE_PLACEMENT_PER_MOTOR",zTilePlacementPerMotor},
@@ -223,7 +228,9 @@ ProjectionPreviewResult stitchProjectionPreview(const QString& manifestPath,cons
         std::vector<Edge> edges;
         for(auto [a,b]:neighbors){check(cancel);Edge e;e.a=a;e.b=b;e.delta=tiles[b].nominal-tiles[a].nominal;
             auto coarse=match(tiles[a].small,tiles[b].small,e.delta*scale,12);
-            if(coarse.valid){auto ra=readImageFile(tiles[a].file),rb=readImageFile(tiles[b].file);cv::Mat fa,fb;fa=flatCorrect(ra,gain);fb=flatCorrect(rb,gain);
+            if(coarse.valid){auto ra=readImageFile(tiles[a].file),rb=readImageFile(tiles[b].file);
+                if(rotate180){cv::Mat oa,ob;cv::flip(ra,oa,-1);cv::flip(rb,ob,-1);ra=std::move(oa);rb=std::move(ob);}
+                cv::Mat fa,fb;fa=flatCorrect(ra,gain);fb=flatCorrect(rb,gain);
                 auto fine=match(fa,fb,coarse.delta/scale,6);if(fine.valid){e.delta=fine.delta;e.score=fine.score;e.accepted=true;}}
             edges.push_back(e);
         }
@@ -235,7 +242,7 @@ ProjectionPreviewResult stitchProjectionPreview(const QString& manifestPath,cons
                 result.outputDirectory=root.filePath("PreviewStitch_"+QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss_zzz"));
                 if(QFileInfo::exists(result.outputDirectory)||!QDir().mkpath(result.outputDirectory))throw std::runtime_error("Cannot create new stitch output directory.");}
             QString file=QDir(result.outputDirectory).filePath(name+"_overview.tif");
-            saveMap(file,tiles,final.second,{final.first.report.value("WIDTH").toInt(),final.first.report.value("HEIGHT").toInt()},gain,cancel);
+            saveMap(file,tiles,final.second,{final.first.report.value("WIDTH").toInt(),final.first.report.value("HEIGHT").toInt()},gain,rotate180,cancel);
         }
     }
     if(saveFullResolution&&!result.outputDirectory.isEmpty()){

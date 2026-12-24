@@ -28,15 +28,17 @@ int main(int argc,char** argv){QCoreApplication app(argc,argv);try{
         {"X0_START_UM",0},{"X90_START_UM",0},{"Z_START_UM",0},{"X0_STEP_UM",dx*.65},{"X90_STEP_UM",dx*.65},
         {"Z_STEP_UM",-dz*.65},{"X0_COUNT",2},{"X90_COUNT",2},{"Z_COUNT",2},{"COMPLETED",true}};
     QJsonArray tiles;const int order[4][2]={{0,0},{1,0},{1,1},{0,1}};
-    // Synthetic tiles follow the measured BL13HB directions. The specimen
-    // has a small scale error and a lateral drift with height.
+    // X0 input tiles emulate an ORCA export rotated 180 degrees. The preview
+    // transform restores the canonical coordinates before matching and fusion.
     auto sceneOrigin=[](int phase,int x,int z){
-        return cv::Point(250+(phase?1:-1)*x*(dx+2)+z,220+z*(dz-1)-x);
+        return cv::Point(250+(phase?1:-1)*x*(dx+2)+z,220+(phase?1:-1)*z*(dz-1)-x);
     };
     for(int phase=0;phase<2;++phase)for(int k=0;k<4;++k){int x=order[k][0],z=order[k][1];QString name=phase?"R90":"R0";
         QString path=QDir(root).filePath(name+QString("/tile_%1.tif").arg(k));
         // Actual step is slightly different from nominal, including cross-axis drift.
-        require(writeImageFile(path,raw(cv::Rect(sceneOrigin(phase,x,z),cv::Size(w,h)))),"write synthetic tile");
+        cv::Mat tile=raw(cv::Rect(sceneOrigin(phase,x,z),cv::Size(w,h))).clone();
+        if(phase==0)cv::flip(tile,tile,-1);
+        require(writeImageFile(path,tile),"write synthetic tile");
         tiles.append(QJsonObject{{"PHASE",name},{"INDEX",phase*4+k+1},{"FILE",path},{"COMPLETED",true},
             {"X_INDEX",x},{"Z_INDEX",z},{"X0_UM",x*dx*.65},{"X90_UM",x*dx*.65},{"Z_UM",-z*dz*.65}});
     }
@@ -52,9 +54,10 @@ int main(int argc,char** argv){QCoreApplication app(argc,argv);try{
         std::cout<<QJsonDocument(report).toJson(QJsonDocument::Compact).toStdString()<<'\n';
         require(report.value("REGISTERED_EDGES").toInt()==4,"All four grid neighbors registered");
         require(report.value("DIRECTION_SOURCE")=="BL13HB-measured-image-directions"
+                &&report.value("IMAGE_ORIENTATION")== (phase==0?"rotated-180":"unchanged")
                 &&report.value("X0_TILE_PLACEMENT_PER_MOTOR").toDouble()==-1.
                 &&report.value("X90_TILE_PLACEMENT_PER_MOTOR").toDouble()==1.
-                &&report.value("Z_TILE_PLACEMENT_PER_MOTOR").toDouble()==-1.,
+                &&report.value("Z_TILE_PLACEMENT_PER_MOTOR").toDouble()==(phase==0?1.:-1.),
                 "Preview persisted BL13HB camera-coordinate mapping");
         require(report.value("FLAT_CORRECTION").toObject().value("APPLIED").toBool(),"Measured flat applied");
         auto positions=report.value("TILES").toArray();auto first=positions[0].toObject();
@@ -84,10 +87,12 @@ int main(int argc,char** argv){QCoreApplication app(argc,argv);try{
         cv::Mat flat(h,w,CV_16U);
         for(int y=0;y<h;++y)for(int x=0;x<w;++x){double nx=2.*x/(w-1)-1,ny=2.*y/(h-1)-1;
             flat.at<unsigned short>(y,x)=cv::saturate_cast<unsigned short>(30000*std::exp(-(phase?0.3:0.5)*nx*nx-0.6*ny*ny+0.1*phase*nx));}
-        QString name=phase?"R90":"R0";require(writeImageFile(flats[name].toObject()["FILE"].toString(),flat),"shaded flat");
+        QString name=phase?"R90":"R0";cv::Mat storedFlat=flat;if(phase==0)cv::flip(flat,storedFlat,-1);
+        require(writeImageFile(flats[name].toObject()["FILE"].toString(),storedFlat),"shaded flat");
         for(auto v:tiles){auto t=v.toObject();if(t["PHASE"].toString()!=name)continue;
             int ix=t["X_INDEX"].toInt(),iz=t["Z_INDEX"].toInt();cv::Mat src=raw(cv::Rect(sceneOrigin(phase,ix,iz),cv::Size(w,h))),shaded(h,w,CV_16U);
             for(int y=0;y<h;++y)for(int x=0;x<w;++x)shaded.at<unsigned short>(y,x)=cv::saturate_cast<unsigned short>(src.at<unsigned short>(y,x)*flat.at<unsigned short>(y,x)/30000.);
+            if(phase==0)cv::flip(shaded,shaded,-1);
             require(writeImageFile(t["FILE"].toString(),shaded),"shaded specimen");}
     }
     auto corrected=stitchProjectionPreview(path,manifest,0,true,cancel);
@@ -114,25 +119,25 @@ int main(int argc,char** argv){QCoreApplication app(argc,argv);try{
         if(kind==2)invalid.at<unsigned short>(0,0)=65535;
         require(writeImageFile(flats["R0"].toObject()["FILE"].toString(),invalid),"invalid flat");rejected=false;
         try{stitchProjectionPreview(path,manifest,0,false,cancel);}catch(...){rejected=true;}require(rejected,"Reject wrong dimensions/type or near-dark flat");}
-    auto single=manifest;single["TILES"]=QJsonArray{tiles[0]};
-    single["X0_COUNT"]=1;single["Z_COUNT"]=1;
-    const auto flatPath=flats["R0"].toObject()["FILE"].toString();
+    auto single=manifest;single["TILES"]=QJsonArray{tiles[4]};
+    single["X90_COUNT"]=1;single["Z_COUNT"]=1;
+    const auto flatPath=flats["R90"].toObject()["FILE"].toString();
     cv::Mat clipped(h,w,CV_16U,cv::Scalar(20000));
     clipped.at<unsigned short>(30,40)=0;
     clipped.at<unsigned short>(31,41)=65535;
     require(writeImageFile(flatPath,clipped),"write clipped flat");
     auto preview=stitchProjectionPreview(path,single,0,true,cancel);
-    auto source=readImageFile(tiles[0].toObject()["FILE"].toString());
-    auto disk=readImageFile(QDir(preview.outputDirectory).filePath("R0_overview.tif"));
-    require(cv::checkRange(preview.maps[0].image),"Correction is finite");
-    require(std::abs(preview.maps[0].image.at<float>(30,40)-source.at<unsigned short>(30,40))<0.1
+    cv::Mat source=readImageFile(tiles[4].toObject()["FILE"].toString());
+    auto disk=readImageFile(QDir(preview.outputDirectory).filePath("R90_overview.tif"));
+    require(cv::checkRange(preview.maps[1].image),"Correction is finite");
+    require(std::abs(preview.maps[1].image.at<float>(30,40)-source.at<unsigned short>(30,40))<0.1
             &&disk.at<unsigned short>(30,40)==source.at<unsigned short>(30,40),"Zero flat leaves pixel unchanged");
-    require(std::abs(preview.maps[0].image.at<float>(31,41)-source.at<unsigned short>(31,41)*cv::mean(clipped)[0]/65535.)<0.1,
+    require(std::abs(preview.maps[1].image.at<float>(31,41)-source.at<unsigned short>(31,41)*cv::mean(clipped)[0]/65535.)<0.1,
             "Clipped flat permits finite correction");
     require(cv::norm(clipped,readImageFile(flatPath),cv::NORM_INF)==0,"Preserve original flat");
     clipped.setTo(65535);
     require(writeImageFile(flatPath,clipped),"write fully clipped flat");
-    require(!stitchProjectionPreview(path,single,0,false,cancel).maps[0].image.empty(),"Clipping alone must not stop preview");
+    require(!stitchProjectionPreview(path,single,0,false,cancel).maps[1].image.empty(),"Clipping alone must not stop preview");
     for(const auto& phase:{QString("R0"),QString("R90")})require(writeImageFile(flats[phase].toObject()["FILE"].toString(),cv::Mat(h,w,CV_16U,cv::Scalar(30000))),"restore flat");
     // Weak texture must not be forced into a confident match.
     for(auto v:tiles)require(writeImageFile(v.toObject().value("FILE").toString(),cv::Mat(h,w,CV_16U,cv::Scalar(500))),"blank tiles");
@@ -143,7 +148,7 @@ int main(int argc,char** argv){QCoreApplication app(argc,argv);try{
         require(report["REGISTERED_EDGES"].toInt()==0,"Blank texture produced a spurious match");
         require(std::abs(positions[1].toObject()["X_PX"].toDouble()-positions[0].toObject()["X_PX"].toDouble()-(phase?dx:-dx))<1e-6,
                 "Blank texture changed horizontal direction");
-        require(std::abs(positions[3].toObject()["Y_PX"].toDouble()-positions[0].toObject()["Y_PX"].toDouble()-dz)<1e-6,
+        require(std::abs(positions[3].toObject()["Y_PX"].toDouble()-positions[0].toObject()["Y_PX"].toDouble()-(phase?dz:-dz))<1e-6,
                 "Blank texture changed vertical direction");
     }
     // X0 and X90 are each measured at their own reference angle. With a
@@ -157,7 +162,7 @@ int main(int argc,char** argv){QCoreApplication app(argc,argv);try{
             const auto p = maps[phase].report["TILES"].toArray();
             const double shift = p[1].toObject()["X_PX"].toDouble() - p[0].toObject()["X_PX"].toDouble();
             require(std::abs(shift - (phase ? dx : -dx) * projected) < 1e-6, "Wrong off-axis preview displacement");
-            require(std::abs(p[3].toObject()["Y_PX"].toDouble()-p[0].toObject()["Y_PX"].toDouble()-dz)<1e-6,
+            require(std::abs(p[3].toObject()["Y_PX"].toDouble()-p[0].toObject()["Y_PX"].toDouble()-(phase?dz:-dz))<1e-6,
                     "Start angle affected preview Z");
             if (projected == 0) require(maps[phase].report["WIDTH"].toInt() == w, "Phantom preview column");
         }
