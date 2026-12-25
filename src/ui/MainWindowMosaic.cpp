@@ -880,8 +880,10 @@ void MainWindow::abortMosaic(const QString &message)
     ctRecoveryConfirmed_ = false;
     if (ctRunning_)
         stopCtAcquisition();
-    if (kohzuController_)
+    if (kohzuController_ && motorConnected_)
         QMetaObject::invokeMethod(kohzuController_, "recoverAfterInterruptedSession", Qt::QueuedConnection);
+    else
+        appendLog(QStringLiteral("Mosaic stopped while Kohzu was disconnected; recovery will run after reconnect."));
     setMosaicLocked(true);
     ctSavePathEdit_->setText(mosaicRoot_);
     if (!mosaicFormalTiles_.isEmpty() && (beamStatus=="PROBABLE_LOSS" || beamStatus=="REVIEW")) {

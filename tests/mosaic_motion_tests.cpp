@@ -79,7 +79,7 @@ int main(int argc, char **argv)
         ct::KohzuController motor;
         motor.addAxis(15);
         motor.setIdlePollingEnabled(false);
-        bool connected = false, ok = false;
+        bool connected = false, ok = false, recoveryDeferred = false;
         qint64 reported=-1;
         QObject::connect(&motor,&ct::KohzuController::axisUpdated,[&](int axis,qint64 p,const QString &) {
             if (axis==15) reported=p;
@@ -94,7 +94,10 @@ int main(int argc, char **argv)
         bool blocked = false;
         QObject::connect(&motor, &ct::KohzuController::logMessage, [&](const QString &text) {
             blocked = text.contains(QStringLiteral("BL13HB OFFLINE: Kohzu connection blocked."));
+            recoveryDeferred = recoveryDeferred || text.contains(QStringLiteral("Kohzu recovery deferred until the controller reconnects."));
         });
+        motor.recoverAfterInterruptedSession();
+        insist(recoveryDeferred && !connected, "Disconnected recovery must defer without reporting an error");
         motor.connectToController("localhost", port);
         insist(blocked && !connected, "Simulator must reject other host strings");
         blocked = false;

@@ -602,7 +602,7 @@ void KohzuController::recoverAfterInterruptedSession()
 {
     if (!isConnected())
     {
-        emit logMessage(QStringLiteral("Kohzu recovery skipped: controller is not connected."));
+        emit logMessage(QStringLiteral("Kohzu recovery deferred until the controller reconnects."));
         return;
     }
 
